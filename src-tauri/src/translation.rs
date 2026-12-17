@@ -1175,7 +1175,7 @@ fn request_translations(
     }
     let user_prompt = serde_json::to_string(&payload)
         .map_err(|e| AppError::Internal(format!("序列化翻译输入失败: {e}")))?;
-    let body = json!({
+    let mut body = json!({
         "model": model,
         "messages": [
             {"role": "system", "content": system},
@@ -1184,6 +1184,17 @@ fn request_translations(
         "temperature": 0.2,
         "stream": false
     });
+    if cfg.provider == "local" {
+        // Ollama supports JSON-mode output and request-level keep_alive. Keep
+        // these Ollama-specific fields out of generic OpenAI-compatible servers.
+        let is_ollama = base.contains("11434") || base.to_ascii_lowercase().contains("ollama");
+        if is_ollama {
+            if let Some(object) = body.as_object_mut() {
+                object.insert("response_format".into(), json!({"type": "json_object"}));
+                object.insert("keep_alive".into(), json!("5m"));
+            }
+        }
+    }
     let url = chat_url(base);
     let mut request = client.post(&url).json(&body);
     if !api_key.trim().is_empty() {
@@ -1224,6 +1235,35 @@ fn request_translations(
     })
 }
 
+fn is_json_parse_failure(error: &AppError) -> bool {
+    matches!(error, AppError::Network(message) if message.contains("模型没有返回有效的 JSON 译文"))
+}
+
+/// 参考 GalTransl 的 smartRetry / AiNiee 的拆分重试：本地模型偶尔会返回
+/// 截断或损坏的 JSON。解析失败时把同一批文本减半重试，而不是让整批失败。
+fn request_translations_adaptive(
+    client: &Client,
+    cfg: &TranslationConfig,
+    texts: &[String],
+) -> AppResult<HashMap<String, String>> {
+    match request_translations(client, cfg, texts) {
+        Ok(response) => Ok(response),
+        Err(error) if is_json_parse_failure(&error) && texts.len() > 1 => {
+            let middle = texts.len() / 2;
+            let mut response = request_translations_adaptive(client, cfg, &texts[..middle])?;
+            let right = request_translations_adaptive(client, cfg, &texts[middle..])?;
+            for (key, value) in right {
+                let index = key.parse::<usize>().map_err(|_| {
+                    AppError::Internal(format!("翻译响应索引无效: {key}"))
+                })?;
+                response.insert((index + middle).to_string(), value);
+            }
+            Ok(response)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub fn translate_batch(db: &Db, root: &Path) -> AppResult<TranslationBatchResult> {
     let cfg = load_config(db)?;
     validate_config(&cfg)?;
@@ -1259,7 +1299,7 @@ pub fn translate_batch(db: &Db, root: &Path) -> AppResult<TranslationBatchResult
     let response = if cfg.provider == "bing" {
         request_bing_translations(&client, &cfg, &batch)?
     } else {
-        request_translations(&client, &cfg, &batch)?
+        request_translations_adaptive(&client, &cfg, &batch)?
     };
     let mut by_source = HashMap::new();
     for (index, source) in batch.iter().enumerate() {
