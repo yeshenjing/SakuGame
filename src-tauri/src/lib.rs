@@ -186,6 +186,7 @@ pub fn run() {
             commands::plugin_python_status,
             commands::set_plugin_python_path,
             commands::get_active_catalog,
+            commands::list_custom_tags,
             commands::get_active_providers,
             commands::get_plugin_logs,
             // v0.7.0 v2：启动器插件（协议 §2 / §5）

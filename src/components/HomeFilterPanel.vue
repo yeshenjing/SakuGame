@@ -30,7 +30,14 @@ import {
   selectionMode,
 } from "../homeSelectionState";
 import { sortCollections } from "../collectionSortState";
-import type { ActiveCatalog, ActiveGroupInfo, CollectionRow, GameRow, HomeScope } from "../types";
+import type {
+  ActiveCatalog,
+  ActiveGroupInfo,
+  CollectionRow,
+  GameRow,
+  HomeScope,
+  TagItem,
+} from "../types";
 
 const props = defineProps<{
   /** 全库档案（用于推导可选项与库内标签集合） */
@@ -93,6 +100,7 @@ function togglePanel() {
 }
 
 function toggleDropdown(kind: "workTypes" | "years" | "tags" | "langs") {
+  if (kind === "tags" && openDropdown.value !== "tags") void loadCatalog();
   openDropdown.value = openDropdown.value === kind ? null : kind;
 }
 
@@ -162,6 +170,7 @@ const langDropdownOptions = computed<DualFilterOption[]>(() =>
 // ---- 标签词表（内置静态词表 ∪ 已启用插件词表；只列库内出现过的标签） ----
 
 const activeGroups = ref<ActiveGroupInfo[] | null>(null);
+const customTags = ref<TagItem[]>([]);
 
 const STATIC_GROUPS = (catalog as { groups?: { core?: string[]; r18?: string[] } }).groups;
 const STATIC_R18 = new Set(STATIC_GROUPS?.r18 ?? []);
@@ -181,6 +190,11 @@ async function loadCatalog() {
   } catch {
     activeGroups.value = null;
   }
+  try {
+    customTags.value = await api.getCustomTags();
+  } catch {
+    customTags.value = [];
+  }
 }
 
 const libraryTagIds = computed(() => tagInLibrary(props.games));
@@ -189,6 +203,17 @@ const tagDropdownOptions = computed<DualFilterOption[]>(() => {
   const lib = libraryTagIds.value;
   const result: DualFilterOption[] = [];
   const dynamic = activeGroups.value;
+  const customOptions: DualFilterOption[] = customTags.value
+    .filter((t) => lib.has(t.id))
+    .map((t) => ({
+      key: t.id,
+      label: t.name,
+      group: "自定义标签",
+      badge: "自定义",
+      r18: false,
+      searchTerms: [],
+    }));
+  const withCustom = () => [...result, ...customOptions];
 
   if (dynamic && dynamic.length > 0) {
     for (const group of dynamic) {
@@ -205,7 +230,7 @@ const tagDropdownOptions = computed<DualFilterOption[]>(() => {
         });
       }
     }
-    return result;
+    return withCustom();
   }
 
   for (const name of [...(STATIC_GROUPS?.core ?? []), ...(STATIC_GROUPS?.r18 ?? [])]) {
@@ -226,7 +251,7 @@ const tagDropdownOptions = computed<DualFilterOption[]>(() => {
       }
     }
   }
-  return result;
+  return withCustom();
 });
 
 // ---------------------------------------------------------------------------

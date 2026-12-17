@@ -43,6 +43,7 @@ import type {
   ScanProgress,
   ScanSummary,
   SearchHint,
+  TagItem,
   TransferPreflight,
   TransferProgressEvent,
   TransferTaskView,
@@ -306,6 +307,7 @@ export const api = {
     invoke<PluginPythonStatus>("plugin_python_status", { refresh }),
   setPluginPythonPath: (path: string) => invoke<void>("set_plugin_python_path", { path }),
   getActiveCatalog: () => invoke<ActiveCatalog>("get_active_catalog"),
+  getCustomTags: () => invoke<TagItem[]>("list_custom_tags"),
   getActiveProviders: () => invoke<ActiveProvider[]>("get_active_providers"),
   getPluginLogs: (id: string) => invoke<string | null>("get_plugin_logs", { id }),
 

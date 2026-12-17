@@ -27,7 +27,7 @@ use crate::models::{
     MetadataSearchItem, MissingGameRow, NetworkConfig, NewRepository, RecommendFilter,
     RecommendPoolCount, RepositoryDeletePreview, RepositoryLocator, RepositoryRow, ScanPhase,
     ScanProgress, ScanScope, ScanSummary, SearchHint, TransferPreflight, TransferTaskView,
-    UnblockOutcome, VersionState, VideoAvailability, WritebackCandidates,
+    TagItem, UnblockOutcome, VersionState, VideoAvailability, WritebackCandidates,
 };
 use crate::play_monitor;
 use crate::play_monitor::PlayMonitor;
@@ -4003,6 +4003,12 @@ pub fn set_plugin_python_path(state: State<'_, AppState>, path: String) -> AppRe
 #[tauri::command]
 pub fn get_active_catalog() -> AppResult<plugins::ActiveCatalogDto> {
     Ok(plugins::active_catalog_dto())
+}
+
+/// 库中已保存过的自定义标签（`custom:` 前缀）。
+#[tauri::command]
+pub fn list_custom_tags(state: State<'_, AppState>) -> AppResult<Vec<TagItem>> {
+    state.db.with(metadata::list_custom_tags)
 }
 
 /// 已启用插件的提供商列表（数据源胶囊动态生成用）。

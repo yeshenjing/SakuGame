@@ -1,6 +1,6 @@
 //! v0.3.0：在线元数据爬取、媒体本地化、冲突比对与生命周期管理。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -22,7 +22,7 @@ use crate::models::{
     GameMetadata, GameMetadataPatch, MetadataChangelogItem, MetadataConflictChoice,
     MetadataConflictField, MetadataCreators, MetadataDetailSection, MetadataFetchOutcome,
     MetadataImageAsset, MetadataProgressEvent, MetadataSearchItem, MetadataVideoAsset,
-    MetaImageKind, NetworkConfig, SearchHint, VideoAvailability,
+    MetaImageKind, NetworkConfig, SearchHint, TagItem, VideoAvailability,
 };
 use crate::scanner;
 
@@ -1694,9 +1694,15 @@ pub fn apply_manual_patch(
     let preserved: Vec<String> = meta
         .tags
         .iter()
-        .filter(|id| match catalog.genre(id) {
-            None => true,
-            Some(genre) => genre.scope == "extra",
+        .filter(|id| {
+            // 自定义标签由本次 patch 显式控制，不能被"未知存量"逻辑复活。
+            if id.trim_start().starts_with(crate::catalog::CUSTOM_TAG_PREFIX) {
+                return false;
+            }
+            match catalog.genre(id) {
+                None => true,
+                Some(genre) => genre.scope == "extra",
+            }
         })
         .cloned()
         .collect();
@@ -1752,6 +1758,28 @@ pub fn apply_manual_patch(
     )?;
 
     Ok(meta)
+}
+
+/// 列出库中已保存过的全部自定义标签（`custom:` 前缀），按展示名排序。
+pub fn list_custom_tags(conn: &Connection) -> AppResult<Vec<TagItem>> {
+    let mut stmt = conn.prepare("SELECT tags_json FROM game_metadata WHERE tags_json IS NOT NULL")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut by_name: BTreeMap<String, String> = BTreeMap::new();
+    for row in rows {
+        let raw = row?;
+        let ids: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+        for id in ids {
+            if let Some(name) = crate::catalog::custom_tag_name(&id) {
+                if let Some(canonical) = crate::catalog::custom_tag_id(name) {
+                    by_name.entry(name.to_string()).or_insert(canonical);
+                }
+            }
+        }
+    }
+    Ok(by_name
+        .into_iter()
+        .map(|(name, id)| TagItem { id, name })
+        .collect())
 }
 
 /// 把用户选到的本地图片复制进 SakuMeta 对应目录，返回落盘后的绝对路径

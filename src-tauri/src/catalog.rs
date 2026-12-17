@@ -116,6 +116,33 @@ fn normalize_key(raw: &str) -> String {
         .collect()
 }
 
+/// 用户自定义标签 ID 前缀；自定义标签不依赖官方词表。
+pub const CUSTOM_TAG_PREFIX: &str = "custom:";
+
+/// 自定义标签展示名的最大字符数。
+pub const CUSTOM_TAG_NAME_MAX_CHARS: usize = 40;
+
+/// 从自定义标签 ID 中取出合法展示名。
+///
+/// - 必须以 `custom:` 开头；
+/// - 去除首尾空白后不能为空、不能超过 40 个字符、不能包含控制字符。
+pub fn custom_tag_name(id: &str) -> Option<&str> {
+    let name = id.trim().strip_prefix(CUSTOM_TAG_PREFIX)?.trim();
+    if name.is_empty()
+        || name.chars().count() > CUSTOM_TAG_NAME_MAX_CHARS
+        || name.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    Some(name)
+}
+
+/// 把自定义标签展示名规范化为 `custom:<name>` ID；非法名称返回 `None`。
+pub fn custom_tag_id(raw: &str) -> Option<String> {
+    let id = format!("{CUSTOM_TAG_PREFIX}{}", raw.trim());
+    custom_tag_name(&id).map(|name| format!("{CUSTOM_TAG_PREFIX}{name}"))
+}
+
 impl Catalog {
     fn from_json(raw: &str) -> Result<Self, serde_json::Error> {
         let file: CatalogFile = serde_json::from_str(raw)?;
@@ -236,6 +263,16 @@ impl Catalog {
     pub fn normalize_tag_list(&self, items: &[String]) -> Vec<String> {
         let mut out: Vec<String> = Vec::with_capacity(items.len());
         for item in items {
+            if item.trim_start().starts_with(CUSTOM_TAG_PREFIX) {
+                if let Some(name) = custom_tag_name(item) {
+                    if let Some(id) = custom_tag_id(name) {
+                        if !out.iter().any(|x| x == &id) {
+                            out.push(id);
+                        }
+                    }
+                }
+                continue;
+            }
             let Some(genre) = self.resolve(item) else {
                 continue;
             };
@@ -251,6 +288,16 @@ impl Catalog {
     pub fn normalize_tag_list_visible(&self, items: &[String]) -> Vec<String> {
         let mut out: Vec<String> = Vec::with_capacity(items.len());
         for item in items {
+            if item.trim_start().starts_with(CUSTOM_TAG_PREFIX) {
+                if let Some(name) = custom_tag_name(item) {
+                    if let Some(id) = custom_tag_id(name) {
+                        if !out.iter().any(|x| x == &id) {
+                            out.push(id);
+                        }
+                    }
+                }
+                continue;
+            }
             let Some(genre) = self.resolve(item) else {
                 continue;
             };
@@ -281,6 +328,15 @@ impl Catalog {
     pub fn display_tag_items(&self, ids: &[String]) -> Vec<TagItem> {
         let mut out: Vec<TagItem> = Vec::with_capacity(ids.len());
         for id in ids {
+            if let Some(name) = custom_tag_name(id) {
+                if !out.iter().any(|x| x.name == name) {
+                    out.push(TagItem {
+                        id: custom_tag_id(name).unwrap_or_else(|| id.clone()),
+                        name: name.to_string(),
+                    });
+                }
+                continue;
+            }
             let Some(genre) = self.genre(id) else {
                 continue;
             };
@@ -673,6 +729,32 @@ mod tests {
         assert_eq!(c.normalize_tag_list(&raw), vec!["011", "010"]);
         assert!(c.normalize_tag_list(&[]).is_empty());
         assert_eq!(c.normalize_tag_list_visible(&["011".into()]), vec!["011"]);
+    }
+
+    #[test]
+    fn custom_tags_normalize_and_display() {
+        let c = catalog();
+        let raw = vec![
+            "custom:女主".to_string(),
+            "  custom: 女主 ".to_string(),
+            "custom:".to_string(),
+            "custom:男主".to_string(),
+            "custom:女主".to_string(),
+        ];
+        assert_eq!(
+            c.normalize_tag_list_visible(&raw),
+            vec!["custom:女主", "custom:男主"]
+        );
+        assert_eq!(c.display_tag_list(&raw), vec!["女主", "男主"]);
+        let items = c.display_tag_items(&raw);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, "custom:女主");
+        assert_eq!(items[0].name, "女主");
+        assert_eq!(items[1].id, "custom:男主");
+        assert_eq!(custom_tag_name("custom:女主"), Some("女主"));
+        assert_eq!(custom_tag_name("custom:   "), None);
+        assert_eq!(custom_tag_name(&format!("custom:{}", "x".repeat(41))), None);
+        assert_eq!(custom_tag_id(" 女主 ").as_deref(), Some("custom:女主"));
     }
 
     #[test]

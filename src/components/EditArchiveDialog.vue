@@ -21,6 +21,7 @@ import type {
   LaunchMode,
   MetadataDetailSection,
   PlayStatus,
+  TagItem,
   VersionState,
 } from "../types";
 
@@ -573,6 +574,8 @@ interface UiGroup {
   items: GenreMeta[];
 }
 
+const CUSTOM_GROUP_KEY = "__custom__";
+
 const AGE_OPTIONS: string[] = (catalog.age_categories as { name: string }[]).map((a) => a.name);
 const AGE_OPTION_SET = new Set(AGE_OPTIONS);
 
@@ -608,6 +611,10 @@ const STATIC_R18_SET = new Set(STATIC_R18_GROUPS);
 
 /** 运行时激活词表（含插件词条与分组徽章） */
 const activeGroups = ref<ActiveGroupInfo[] | null>(null);
+/** 用户自建标签（custom: 前缀，来自库内已有元数据） */
+const customTags = ref<TagItem[]>([]);
+/** 分组折叠态：默认全部折叠，搜索时强制展开命中组 */
+const groupOpen = ref<Record<string, boolean>>({});
 
 async function loadActiveCatalog() {
   try {
@@ -615,6 +622,14 @@ async function loadActiveCatalog() {
     activeGroups.value = data.groups && data.groups.length > 0 ? data.groups : null;
   } catch {
     activeGroups.value = null;
+  }
+  try {
+    customTags.value = await api.getCustomTags();
+    if (customTags.value.length > 0) {
+      groupOpen.value = { ...groupOpen.value, [CUSTOM_GROUP_KEY]: true };
+    }
+  } catch {
+    customTags.value = [];
   }
 }
 
@@ -639,16 +654,35 @@ function groupsToMeta(groups: ActiveGroupInfo[]): UiGroup[] {
 
 const uiGroups = computed<UiGroup[]>(() => {
   const groups = activeGroups.value;
-  if (groups && groups.length > 0) return groupsToMeta(groups);
-  return [...STATIC_CORE_GROUPS, ...STATIC_R18_GROUPS]
-    .map((name) => ({
-      key: name,
-      label: name,
-      r18: STATIC_R18_SET.has(name),
-      badge: null,
-      items: STATIC_GENRES.filter((g) => !g.extra && g.category === name),
-    }))
-    .filter((g) => g.items.length > 0);
+  const list =
+    groups && groups.length > 0
+      ? groupsToMeta(groups)
+      : [...STATIC_CORE_GROUPS, ...STATIC_R18_GROUPS]
+          .map((name) => ({
+            key: name,
+            label: name,
+            r18: STATIC_R18_SET.has(name),
+            badge: null,
+            items: STATIC_GENRES.filter((g) => !g.extra && g.category === name),
+          }))
+          .filter((g) => g.items.length > 0);
+  if (customTags.value.length > 0) {
+    list.push({
+      key: CUSTOM_GROUP_KEY,
+      label: "自定义标签",
+      r18: false,
+      badge: "自定义",
+      items: customTags.value.map((t) => ({
+        id: t.id,
+        name: t.name,
+        category: CUSTOM_GROUP_KEY,
+        extra: false,
+        r18: false,
+        aliases: [],
+      })),
+    });
+  }
+  return list;
 });
 
 /** 全部可见词条（extra 不进任何可见集合） */
@@ -660,8 +694,6 @@ const genreById = computed(() => new Map(visibleGenres.value.map((g) => [g.id, g
 const tagSearch = ref("");
 const tagOpen = ref(false);
 const tagWrapEl = ref<HTMLElement | null>(null);
-/** 分组折叠态：默认全部折叠，搜索时强制展开命中组 */
-const groupOpen = ref<Record<string, boolean>>({});
 
 const searchHits = computed<Set<string> | null>(() => {
   const q = tagSearch.value.trim().toLowerCase();
@@ -725,14 +757,46 @@ const selectedTags = computed(() =>
 
 const triggerPills = computed(() => selectedTags.value.slice(0, 3));
 const overflowCount = computed(() => Math.max(0, selectedTags.value.length - 3));
-const coreGroupCount = computed(() => uiGroups.value.filter((g) => !g.r18).length);
+const coreGroupCount = computed(() =>
+  uiGroups.value.filter((g) => g.key !== CUSTOM_GROUP_KEY && !g.r18).length,
+);
 const r18GroupCount = computed(() => uiGroups.value.filter((g) => g.r18).length);
 const hasR18Groups = computed(() => r18GroupCount.value > 0);
-const footHint = computed(() =>
-  hasR18Groups.value
+const footHint = computed(() => {
+  const base = hasR18Groups.value
     ? `公开通用词表（${coreGroupCount.value} 组）+ R18 扩展词表（${r18GroupCount.value} 组）`
-    : `公开通用词表（${coreGroupCount.value} 组）`,
-);
+    : `公开通用词表（${coreGroupCount.value} 组）`;
+  return customTags.value.length > 0 ? `${base} + 自定义标签（${customTags.value.length} 个）` : base;
+});
+
+const customTagInput = ref("");
+
+function addCustomTag() {
+  const name = customTagInput.value.trim();
+  if (!name) return;
+  if (Array.from(name).length > 40) {
+    emit("toast", "自定义标签最多 40 个字符", true);
+    return;
+  }
+  if (/[\u0000-\u001f\u007f]/.test(name)) {
+    emit("toast", "自定义标签不能包含控制字符", true);
+    return;
+  }
+  const key = name.toLocaleLowerCase();
+  const existing = visibleGenres.value.find((g) => g.name.toLocaleLowerCase() === key);
+  if (existing) {
+    if (!metaDraft.value.tags.includes(existing.id)) metaDraft.value.tags.push(existing.id);
+    customTagInput.value = "";
+    groupOpen.value = { ...groupOpen.value, [CUSTOM_GROUP_KEY]: true };
+    return;
+  }
+  const id = `custom:${name}`;
+  customTags.value = [...customTags.value, { id, name }];
+  if (!metaDraft.value.tags.includes(id)) metaDraft.value.tags.push(id);
+  customTagInput.value = "";
+  tagSearch.value = "";
+  groupOpen.value = { ...groupOpen.value, [CUSTOM_GROUP_KEY]: true };
+}
 
 function toggleTagOpen() {
   tagOpen.value = !tagOpen.value;
@@ -825,6 +889,8 @@ function buildMetaForm(): MetaForm {
   if (!m) {
     base.title = props.detail.display_name;
     base.workno = props.detail.game_code ?? "";
+    // 无元数据档案也必须带上现有封面，否则保存标签等字段时会把 games.cover_path 清空。
+    base.coverLocal = props.detail.cover_path ?? null;
     return base;
   }
   base.workno = m.workno ?? props.detail.game_code ?? "";
@@ -857,7 +923,7 @@ function buildMetaForm(): MetaForm {
     date: c.date ?? "",
     body: c.body,
   }));
-  base.coverLocal = m.cover_local;
+  base.coverLocal = m.cover_local ?? props.detail.cover_path ?? null;
   base.coverUrl = m.cover_url;
   base.samples = m.samples.map((s) => ({ url: s.url, localPath: s.local_path }));
   return base;
@@ -2536,6 +2602,24 @@ async function requestClose() {
                         清空
                       </button>
                     </div>
+                  </div>
+
+                  <div class="tag-custom-add">
+                    <input
+                      v-model="customTagInput"
+                      maxlength="40"
+                      placeholder="添加自定义标签，如 女主 / NTR"
+                      autocomplete="off"
+                      @keydown.enter.prevent="addCustomTag"
+                    />
+                    <button
+                      type="button"
+                      class="xs primary"
+                      :disabled="!customTagInput.trim()"
+                      @click="addCustomTag"
+                    >
+                      添加
+                    </button>
                   </div>
 
                   <div class="tag-pop-scroll">

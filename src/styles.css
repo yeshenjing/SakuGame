@@ -5869,6 +5869,25 @@ button.gdet-tag-pill:hover {
   cursor: default;
 }
 
+.tag-custom-add {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+}
+.tag-custom-add input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 4px 9px;
+  font-size: 12px;
+}
+.tag-custom-add button {
+  flex-shrink: 0;
+}
+
 .tag-pop-scroll {
   flex: 1;
   overflow-y: auto;
