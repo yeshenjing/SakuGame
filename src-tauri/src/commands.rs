@@ -36,6 +36,7 @@ use crate::scanner::{self, ScanConfig, ScanControl};
 use crate::state::{ActiveScan, AppState, ScanSlot};
 use crate::store;
 use crate::transfer;
+use crate::translation;
 
 // ---------------------------------------------------------------------------
 // 仓库
@@ -6036,6 +6037,107 @@ pub(crate) fn commit_archive_to_db_and_meta_in(
             Err(e)
         }
     }
+}
+
+/// 翻译功能使用的游戏根目录。
+///
+/// 多数游戏没有 `selected_version_id`；此时回退到该游戏第一个可用版本，
+/// 再复用启动链的版本根解析逻辑（SSD 直玩直接落仓库目录）。
+fn resolve_translation_root(db: &Db, game_id: i64) -> AppResult<PathBuf> {
+    let version_id = match selected_version_id(db, game_id)? {
+        Some(id) => id,
+        None => db
+            .with(|conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT id FROM game_versions
+                         WHERE game_id=?1 AND status='ok'
+                         ORDER BY id LIMIT 1",
+                        params![game_id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?)
+            })?
+            .ok_or_else(|| AppError::LaunchFailed("该游戏没有可用于翻译的版本".into()))?,
+    };
+    let meta = db.with(|conn| load_launch_meta(conn, version_id))?;
+    resolve_version_root(db, version_id, &meta)
+}
+
+#[tauri::command]
+pub fn translation_get_config(
+    state: State<'_, AppState>,
+) -> AppResult<translation::TranslationConfig> {
+    translation::load_config(&state.db)
+}
+
+#[tauri::command]
+pub fn translation_set_config(
+    state: State<'_, AppState>,
+    config: translation::TranslationConfig,
+) -> AppResult<translation::TranslationConfig> {
+    translation::save_config(&state.db, config)
+}
+
+#[tauri::command]
+pub fn translation_status(
+    state: State<'_, AppState>,
+    game_id: i64,
+) -> AppResult<translation::TranslationStatus> {
+    let root = resolve_translation_root(&state.db, game_id)?;
+    translation::status(&state.db, &root)
+}
+
+#[tauri::command]
+pub fn translation_extract(
+    state: State<'_, AppState>,
+    game_id: i64,
+) -> AppResult<translation::TranslationStatus> {
+    let root = resolve_translation_root(&state.db, game_id)?;
+    translation::extract(&state.db, &root)
+}
+
+#[tauri::command]
+pub fn translation_apply(
+    state: State<'_, AppState>,
+    game_id: i64,
+) -> AppResult<translation::TranslationStatus> {
+    let root = resolve_translation_root(&state.db, game_id)?;
+    translation::apply(&state.db, &root)
+}
+
+#[tauri::command]
+pub fn translation_restore(
+    state: State<'_, AppState>,
+    game_id: i64,
+) -> AppResult<translation::TranslationStatus> {
+    let root = resolve_translation_root(&state.db, game_id)?;
+    translation::restore(&state.db, &root)
+}
+
+#[tauri::command]
+pub async fn translation_translate_batch(
+    state: State<'_, AppState>,
+    game_id: i64,
+) -> AppResult<translation::TranslationBatchResult> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = resolve_translation_root(&db, game_id)?;
+        translation::translate_batch(&db, &root)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("翻译任务失败：{e}")))?
+}
+
+#[tauri::command]
+pub async fn translation_test(
+    state: State<'_, AppState>,
+    config: translation::TranslationConfig,
+) -> AppResult<String> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || translation::test_config(&db, config))
+        .await
+        .map_err(|e| AppError::Internal(format!("翻译测试失败：{e}")))?
 }
 
 #[cfg(test)]

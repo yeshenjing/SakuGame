@@ -18,6 +18,7 @@ pub mod scanner;
 pub mod state;
 pub mod store;
 pub mod transfer;
+pub mod translation;
 
 use tauri::{Emitter, Manager};
 
@@ -203,6 +204,14 @@ pub fn run() {
             commands::set_collection_pinned,
             commands::set_collection_cover,
             commands::clear_collection_cover,
+            commands::translation_get_config,
+            commands::translation_set_config,
+            commands::translation_status,
+            commands::translation_extract,
+            commands::translation_translate_batch,
+            commands::translation_apply,
+            commands::translation_restore,
+            commands::translation_test,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

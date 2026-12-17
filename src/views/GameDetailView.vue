@@ -22,6 +22,7 @@ import EditArchiveDialog from "../components/EditArchiveDialog.vue";
 import EvictionRecommendDialog from "../components/EvictionRecommendDialog.vue";
 import LaunchConfigDialog from "../components/LaunchConfigDialog.vue";
 import MetadataDialog from "../components/MetadataDialog.vue";
+import TranslationDialog from "../components/TranslationDialog.vue";
 import WritebackDialog from "../components/WritebackDialog.vue";
 import type {
   CollectionRow,
@@ -93,6 +94,7 @@ const archiveTask = ref<TransferTaskView | null>(null);
 
 // v0.3.0：详情页元数据、灯箱与 Tab 状态
 const metaDialogOpen = ref(false);
+const translationOpen = ref(false);
 const activeTab = ref<"detail" | "changelog" | "notes">("detail");
 const activeMediaIdx = ref(0);
 const videoPlaying = ref(false);
@@ -1367,6 +1369,7 @@ onUnmounted(() => {
       <button class="gdet-back" @click="emit('back')">← 返回</button>
       <div class="detail-topbar-right">
         <button class="pill-meta-btn" @click="metaDialogOpen = true">⬇ 下载元数据</button>
+        <button class="pill-meta-btn" @click="translationOpen = true">🌐 翻译</button>
         <button class="pill-edit-btn" @click="openEditArchive">✎ 编辑档案</button>
         <button :disabled="rescanning" @click="rescan">档案重扫</button>
         <button class="danger" @click="removeGame">删除档案</button>
@@ -1965,6 +1968,15 @@ onUnmounted(() => {
     :initial-query="detail?.game_code || ''"
     @close="metaDialogOpen = false"
     @saved="onMetaSaved"
+    @toast="(text, error) => emit('toast', text, error)"
+  />
+
+  <!-- 6.2 RPG Maker MV/MZ 文本翻译 -->
+  <TranslationDialog
+    :open="translationOpen"
+    :game-id="detail?.id ?? props.gameId"
+    @close="translationOpen = false"
+    @changed="loadStates"
     @toast="(text, error) => emit('toast', text, error)"
   />
 

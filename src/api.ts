@@ -44,6 +44,9 @@ import type {
   ScanSummary,
   SearchHint,
   TagItem,
+  TranslationBatchResult,
+  TranslationConfig,
+  TranslationStatus,
   TransferPreflight,
   TransferProgressEvent,
   TransferTaskView,
@@ -377,6 +380,23 @@ export const api = {
   /** 清除收藏夹自定义封面，恢复默认 */
   clearCollectionCover: (collectionId: number) =>
     invoke<void>("clear_collection_cover", { collectionId }),
+
+  // RPG Maker MV/MZ 文本翻译
+  translationGetConfig: () => invoke<TranslationConfig>("translation_get_config"),
+  translationSetConfig: (config: TranslationConfig) =>
+    invoke<TranslationConfig>("translation_set_config", { config }),
+  translationStatus: (gameId: number) =>
+    invoke<TranslationStatus>("translation_status", { gameId }),
+  translationExtract: (gameId: number) =>
+    invoke<TranslationStatus>("translation_extract", { gameId }),
+  translationTranslateBatch: (gameId: number) =>
+    invoke<TranslationBatchResult>("translation_translate_batch", { gameId }),
+  translationApply: (gameId: number) =>
+    invoke<TranslationStatus>("translation_apply", { gameId }),
+  translationRestore: (gameId: number) =>
+    invoke<TranslationStatus>("translation_restore", { gameId }),
+  translationTest: (config: TranslationConfig) =>
+    invoke<string>("translation_test", { config }),
 };
 
 export function onScanProgress(cb: (p: ScanProgress) => void): Promise<UnlistenFn> {

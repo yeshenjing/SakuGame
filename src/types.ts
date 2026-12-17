@@ -932,3 +932,38 @@ export interface ActiveProvider {
   urlPatterns: string[];
   idPatterns: string[];
 }
+
+/** RPG Maker MV/MZ 文本翻译接口配置 */
+export interface TranslationConfig {
+  provider: string;
+  target_lang: string;
+  source_lang: string;
+  batch_size: number;
+  local_base_url: string;
+  local_model: string;
+  local_api_key: string;
+  online_base_url: string;
+  online_model: string;
+  online_api_key: string;
+}
+
+export interface TranslationStatus {
+  supported: boolean;
+  engine: string;
+  data_dir: string;
+  target_lang: string;
+  project_path: string;
+  total: number;
+  translated: number;
+  pending: number;
+  applied: boolean;
+  applied_at: string | null;
+}
+
+export interface TranslationBatchResult {
+  batch: number;
+  translated: number;
+  remaining: number;
+  total: number;
+  status: TranslationStatus;
+}
