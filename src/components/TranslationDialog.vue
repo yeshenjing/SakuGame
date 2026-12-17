@@ -31,9 +31,11 @@ const testError = ref(false);
 let loadSeq = 0;
 
 const busy = computed(() => extracting.value || translating.value || applying.value || restoring.value);
-const providerLabel = computed(() =>
-  config.value?.provider === "online" ? "在线接口" : "本地模型",
-);
+const providerLabel = computed(() => {
+  if (config.value?.provider === "bing") return "必应免费翻译";
+  if (config.value?.provider === "online") return "在线接口";
+  return "本地模型";
+});
 
 async function load() {
   const seq = ++loadSeq;
@@ -302,6 +304,7 @@ function close() {
             <select v-model="config.provider">
               <option value="local">本地模型（Ollama 兼容）</option>
               <option value="online">在线接口（OpenAI 兼容）</option>
+              <option value="bing">必应翻译（微软免费通道，免 Key）</option>
             </select>
           </div>
           <div class="tr-row">
@@ -328,7 +331,7 @@ function close() {
             </div>
             <p class="tr-hint">本地默认校验 Ollama 的 /chat/completions 接口，先启动 Ollama 并准备文本模型。</p>
           </template>
-          <template v-else>
+          <template v-else-if="config.provider === 'online'">
             <div class="tr-row">
               <label>接口地址</label>
               <input v-model="config.online_base_url" placeholder="https://api.deepseek.com/v1" />
@@ -342,6 +345,10 @@ function close() {
               <input v-model="config.online_api_key" type="password" placeholder="在线接口需要填写" />
             </div>
           </template>
+          <p v-else class="tr-hint">
+            使用微软 Edge 的免费网页翻译通道，无需 API Key；请先在 SakuGame 设置里配置可用的网络/代理。
+            该通道为公共接口，批量较大时可能被限流。
+          </p>
           <div class="tr-row">
             <label>每批条数</label>
             <input v-model.number="config.batch_size" type="number" min="1" max="100" />

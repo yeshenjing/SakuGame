@@ -71,6 +71,7 @@ impl TranslationConfig {
     pub fn normalize(&mut self) {
         self.provider = match self.provider.trim().to_ascii_lowercase().as_str() {
             "online" => "online".to_string(),
+            "bing" | "microsoft" => "bing".to_string(),
             _ => "local".to_string(),
         };
         self.target_lang = self.target_lang.trim().to_string();
@@ -205,19 +206,21 @@ fn validate_language(lang: &str) -> AppResult<()> {
 }
 
 fn validate_config(cfg: &TranslationConfig) -> AppResult<()> {
-    if !matches!(cfg.provider.as_str(), "local" | "online") {
-        return Err(AppError::InvalidInput("翻译接口类型必须是 local 或 online".into()));
+    if !matches!(cfg.provider.as_str(), "local" | "online" | "bing") {
+        return Err(AppError::InvalidInput("翻译接口类型必须是 local、online 或 bing".into()));
     }
     validate_language(&cfg.target_lang)?;
     if cfg.batch_size == 0 || cfg.batch_size > 100 {
         return Err(AppError::InvalidInput("每批条数必须在 1 到 100 之间".into()));
     }
-    let (base, model, _) = cfg.active();
-    if !(base.starts_with("http://") || base.starts_with("https://")) {
-        return Err(AppError::InvalidInput("翻译接口地址必须以 http:// 或 https:// 开头".into()));
-    }
-    if model.trim().is_empty() {
-        return Err(AppError::InvalidInput("翻译模型不能为空".into()));
+    if cfg.provider != "bing" {
+        let (base, model, _) = cfg.active();
+        if !(base.starts_with("http://") || base.starts_with("https://")) {
+            return Err(AppError::InvalidInput("翻译接口地址必须以 http:// 或 https:// 开头".into()));
+        }
+        if model.trim().is_empty() {
+            return Err(AppError::InvalidInput("翻译模型不能为空".into()));
+        }
     }
     Ok(())
 }
@@ -896,7 +899,7 @@ pub fn restore(db: &Db, root: &Path) -> AppResult<TranslationStatus> {
 }
 
 fn client_for(db: &Db, cfg: &TranslationConfig) -> AppResult<Client> {
-    if cfg.provider == "online" {
+    if cfg.provider == "online" || cfg.provider == "bing" {
         let network = metadata::get_network_config(db)?;
         metadata::build_client(&network, CLIENT_TIMEOUT_SECS)
     } else {
@@ -973,6 +976,103 @@ fn value_to_string(value: &Value) -> Option<String> {
         return Some(text.to_string());
     }
     None
+}
+
+fn microsoft_lang_code(code: &str, source: bool) -> String {
+    let lower = code.trim().to_ascii_lowercase();
+    if lower.is_empty() || (source && lower == "auto") {
+        return String::new();
+    }
+    match lower.as_str() {
+        "zh" | "zh-cn" | "zh-hans" | "zh-sg" => "zh-Hans".to_string(),
+        "zh-tw" | "zh-hant" | "zh-hk" | "zh-mo" => "zh-Hant".to_string(),
+        "ja" | "jp" => "ja".to_string(),
+        "ko" | "kr" => "ko".to_string(),
+        _ => code.trim().to_string(),
+    }
+}
+
+fn escape_microsoft_text(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+fn decode_microsoft_text(text: &str) -> String {
+    text.replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&#X27;", "'")
+        .replace("&quot;", "\"")
+        .replace("&gt;", ">")
+        .replace("&lt;", "<")
+        .replace("&amp;", "&")
+}
+
+fn request_bing_translations(
+    client: &Client,
+    cfg: &TranslationConfig,
+    texts: &[String],
+) -> AppResult<HashMap<String, String>> {
+    let from = microsoft_lang_code(&cfg.source_lang, true);
+    let to = microsoft_lang_code(&cfg.target_lang, false);
+    let url = format!(
+        "https://edge.microsoft.com/translate/translatetext?from={}&to={}&isEnterpriseClient=false",
+        urlencoding::encode(&from),
+        urlencoding::encode(&to)
+    );
+    let payload: Vec<String> = texts.iter().map(|text| escape_microsoft_text(text)).collect();
+    let response = client
+        .post(&url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(
+            serde_json::to_string(&payload)
+                .map_err(|e| AppError::Internal(format!("序列化微软翻译输入失败: {e}")))?,
+        )
+        .send()
+        .map_err(|e| AppError::Network(format!("微软翻译请求失败: {e}")))?;
+    let status = response.status();
+    let text = response
+        .text()
+        .map_err(|e| AppError::Network(format!("读取微软翻译响应失败: {e}")))?;
+    if !status.is_success() {
+        return Err(AppError::Network(format!(
+            "微软翻译接口 HTTP {}: {}",
+            status.as_u16(),
+            snippet(&text)
+        )));
+    }
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|_| AppError::Network(format!("微软翻译接口返回的不是 JSON: {}", snippet(&text))))?;
+    let items = value
+        .as_array()
+        .ok_or_else(|| AppError::Network(format!("微软翻译返回格式异常: {}", snippet(&text))))?;
+    if items.len() != texts.len() {
+        return Err(AppError::Network(format!(
+            "微软翻译返回条数不一致：期望 {}，实际 {}",
+            texts.len(),
+            items.len()
+        )));
+    }
+    let mut output = HashMap::new();
+    for (index, item) in items.iter().enumerate() {
+        let translated = item
+            .pointer("/translations/0/text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                AppError::Network(format!("微软翻译响应缺少译文: {}", snippet(&text)))
+            })?;
+        output.insert(index.to_string(), decode_microsoft_text(translated));
+    }
+    Ok(output)
 }
 
 fn request_translations(
@@ -1077,7 +1177,11 @@ pub fn translate_batch(db: &Db, root: &Path) -> AppResult<TranslationBatchResult
     }
 
     let client = client_for(db, &cfg)?;
-    let response = request_translations(&client, &cfg, &batch)?;
+    let response = if cfg.provider == "bing" {
+        request_bing_translations(&client, &cfg, &batch)?
+    } else {
+        request_translations(&client, &cfg, &batch)?
+    };
     let mut by_source = HashMap::new();
     for (index, source) in batch.iter().enumerate() {
         if let Some(translation) = response.get(&index.to_string()) {
@@ -1117,7 +1221,12 @@ pub fn test_config(db: &Db, mut cfg: TranslationConfig) -> AppResult<String> {
     cfg.normalize();
     validate_config(&cfg)?;
     let client = client_for(db, &cfg)?;
-    let result = request_translations(&client, &cfg, &["Hello world!".to_string()])?;
+    let texts = vec!["Hello world!".to_string()];
+    let result = if cfg.provider == "bing" {
+        request_bing_translations(&client, &cfg, &texts)?
+    } else {
+        request_translations(&client, &cfg, &texts)?
+    };
     result
         .get("0")
         .cloned()
@@ -1210,6 +1319,16 @@ mod tests {
         let map = parse_translation_map("{\"translations\":{\"0\":{\"translation\":\"好\"}}}").unwrap();
         assert_eq!(map.get("0").unwrap(), "好");
         assert!(parse_translation_map("not json").is_none());
+    }
+
+    #[test]
+    fn maps_microsoft_codes_and_escapes_text() {
+        assert_eq!(microsoft_lang_code("zh-CN", false), "zh-Hans");
+        assert_eq!(microsoft_lang_code("zh-TW", false), "zh-Hant");
+        assert_eq!(microsoft_lang_code("auto", true), "");
+        assert_eq!(microsoft_lang_code("en", true), "en");
+        assert_eq!(escape_microsoft_text("A&B <x>"), "A&amp;B &lt;x&gt;");
+        assert_eq!(decode_microsoft_text("A&amp;B &lt;x&gt;"), "A&B <x>");
     }
 
     #[test]
