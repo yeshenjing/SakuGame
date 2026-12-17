@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import { openDialog } from "@tauri-apps/plugin-dialog";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { api, errorText } from "../api";
 import { askConfirm } from "../confirm";
 import type { TranslationConfig, TranslationStatus } from "../types";

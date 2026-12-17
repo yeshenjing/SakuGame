@@ -922,7 +922,7 @@ fn mtool_target(value: &Value) -> Option<String> {
     ["translation", "target", "text"]
         .iter()
         .find_map(|key| object.get(*key).and_then(Value::as_str))
-        .map(ToOwned::to_owned)
+        .map(|text| text.to_string())
 }
 
 fn parse_mtool_map(raw: &str) -> AppResult<HashMap<String, String>> {
@@ -1604,10 +1604,11 @@ mod tests {
 
     #[test]
     fn parses_and_applies_mtool_map() {
-        let map = parse_mtool_map(
-            "\u{feff}{\"translations\":{\"こんにちは\":\"你好\",\"Hello\":\"你好世界\",\"Same\":\"Same\",\"Empty\":\"\",\"line1\\r\\nline2\":\"换行\"}}",
-        )
-        .unwrap();
+        let raw = format!(
+            "\u{feff}{}",
+            r#"{"translations":{"こんにちは":"你好","Hello":"你好世界","Same":"Same","Empty":"","line1\r\nline2":"换行"}}"#
+        );
+        let map = parse_mtool_map(&raw).unwrap();
         assert_eq!(map.get("こんにちは").unwrap(), "你好");
         let mut project = TranslationProject {
             version: PROJECT_VERSION,
