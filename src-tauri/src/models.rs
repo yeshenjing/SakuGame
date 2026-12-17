@@ -1142,7 +1142,7 @@ pub struct VideoAvailability {
 /// 应用关键路径（均为绝对路径字符串，前端直接用于「在文件管理器中打开」）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppPathsInfo {
-    /// `<app_data_dir>/sakugame.db`
+    /// `<app_data_dir>/sakugame.db`（便携模式为 `<exe 同级>/SakuData/sakugame.db`）
     pub db_path: String,
     /// `SakuPlugin/` 插件库根目录
     pub plugin_dir: String,

@@ -1,0 +1,75 @@
+name: Build Windows Portable
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - portable
+      - main
+    paths-ignore:
+      - 'README.md'
+      - 'CHANGELOG.md'
+      - '**/*.md'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Type-check and build frontend
+        run: pnpm build
+
+      - name: Run Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build Tauri executable
+        run: pnpm tauri build --no-bundle
+
+      - name: Stage portable files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          $exe = 'src-tauri/target/release/sakugame.exe'
+          if (-not (Test-Path $exe)) { throw "missing $exe" }
+          Copy-Item $exe 'release/SakuGame.exe'
+          Copy-Item 'portable/SakuGame-Portable.cmd' 'release/SakuGame-Portable.cmd'
+          Copy-Item 'portable/portable.flag' 'release/portable.flag'
+          Copy-Item 'portable/README.txt' 'release/README.txt'
+          (Get-FileHash 'release/SakuGame.exe' -Algorithm SHA256).Hash.ToLower() + '  SakuGame.exe'
+          $hash = (Get-FileHash 'release/SakuGame.exe' -Algorithm SHA256).Hash.ToLower()
+          "$hash  SakuGame.exe" | Set-Content -Encoding ascii 'release/SHA256SUMS.txt'
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SakuGame-Portable
+          path: release/
+          if-no-files-found: error

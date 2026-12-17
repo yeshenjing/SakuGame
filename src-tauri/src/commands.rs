@@ -4227,9 +4227,7 @@ fn open_dir(app: &AppHandle, dir: &Path) -> AppResult<()> {
 /// 应用关键路径（设置 → 关于）。
 #[tauri::command]
 pub fn get_app_paths(app: AppHandle) -> AppResult<AppPathsInfo> {
-    let data_dir = app
-        .path()
-        .app_data_dir()
+    let data_dir = crate::resolve_data_dir(&app)
         .map_err(|e| AppError::Internal(format!("无法获取应用数据目录: {e}")))?;
     let plugin_dir = plugins::plugin_root()?;
     let meta_dir = metadata::saku_meta_root()?;

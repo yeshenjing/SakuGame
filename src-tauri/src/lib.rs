@@ -21,6 +21,25 @@ pub mod transfer;
 
 use tauri::{Emitter, Manager};
 
+/// 便携模式标记文件名（放在可执行文件同级）。
+pub const PORTABLE_FLAG: &str = "portable.flag";
+/// 便携模式数据目录名（放在可执行文件同级）。
+pub const PORTABLE_DATA_DIR: &str = "SakuData";
+
+/// 解析应用数据目录：
+/// - 可执行文件同级存在 `portable.flag` 时，使用同级的 `SakuData/`；
+/// - 否则沿用系统的应用数据目录。
+pub fn resolve_data_dir(app: &tauri::AppHandle) -> tauri::Result<std::path::PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if dir.join(PORTABLE_FLAG).is_file() {
+                return Ok(dir.join(PORTABLE_DATA_DIR));
+            }
+        }
+    }
+    app.path().app_data_dir()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -30,7 +49,7 @@ pub fn run() {
             let app_version = app.package_info().version.to_string();
             logger::init(&app_version);
 
-            let data_dir = app.path().app_data_dir()?;
+            let data_dir = resolve_data_dir(app.handle())?;
             std::fs::create_dir_all(&data_dir)?;
             logger::info("app", &format!("data_dir={}", data_dir.display()));
             let db = match db::Db::open(&data_dir.join("sakugame.db")) {

@@ -595,7 +595,7 @@ export type CollectionSortMode = "title" | "created_at" | "manual";
 
 /** v0.5.0：应用关键路径（设置 → 关于，点击直达文件管理器） */
 export interface AppPathsInfo {
-  /** `<app_data_dir>/sakugame.db` */
+  /** `<app_data_dir>/sakugame.db`（便携模式为 `<exe 同级>/SakuData/sakugame.db`） */
   db_path: string;
   /** `SakuPlugin/` 插件库根目录 */
   plugin_dir: string;
