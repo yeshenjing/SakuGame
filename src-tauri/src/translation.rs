@@ -971,11 +971,17 @@ fn repair_json_escapes(raw: &str) -> String {
 
 fn parse_translation_map(raw: &str) -> Option<HashMap<String, String>> {
     let repaired = repair_json_escapes(raw);
-    let value: Value = if let (Some(start), Some(end)) = (repaired.find('{'), repaired.rfind('}')) {
-        if end < start {
-            return None;
-        }
-        serde_json::from_str(&repaired[start..=end]).ok()?
+    let value: Value = if let Some(start) = repaired.find('{') {
+        let end = repaired.rfind('}').filter(|end| *end >= start);
+        let candidate = match end {
+            Some(end) => &repaired[start..=end],
+            // Some local models return the complete object but forget the final
+            // closing brace (and may append a markdown fence).
+            None => repaired[start..].trim_end_matches("```").trim_end(),
+        };
+        serde_json::from_str(candidate)
+            .ok()
+            .or_else(|| serde_json::from_str(&format!("{candidate}}}")).ok())?
     } else {
         // Tolerate a model that omitted only the outer braces.
         serde_json::from_str(&format!("{{{repaired}}}")).ok()?
@@ -1393,6 +1399,8 @@ mod tests {
         assert_eq!(map.get("0").unwrap(), "好");
         let map = parse_translation_map(r#""0":"你好","1":"世界""#).unwrap();
         assert_eq!(map.get("1").unwrap(), "世界");
+        let map = parse_translation_map(r#"{"0":"你好","1":"世界""#).unwrap();
+        assert_eq!(map.get("0").unwrap(), "你好");
         let map = parse_translation_map(r#"{"0":"还给你\N[172]","1":"\C[8]你好"}"#).unwrap();
         assert_eq!(map.get("0").unwrap(), "还给你\\N[172]");
         assert_eq!(map.get("1").unwrap(), "\\C[8]你好");
