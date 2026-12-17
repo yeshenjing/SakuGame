@@ -940,13 +940,46 @@ fn snippet(text: &str) -> String {
     cleaned.chars().take(240).collect()
 }
 
-fn parse_translation_map(raw: &str) -> Option<HashMap<String, String>> {
-    let start = raw.find('{')?;
-    let end = raw.rfind('}')?;
-    if end < start {
-        return None;
+fn repair_json_escapes(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch != '\\' {
+            out.push(ch);
+            index += 1;
+            continue;
+        }
+        if let Some(&next) = chars.get(index + 1) {
+            if matches!(next, '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u') {
+                out.push('\\');
+                out.push(next);
+                index += 2;
+                continue;
+            }
+        }
+        // Models often copy RPG Maker control codes such as \N[1] into JSON
+        // strings without doubling the backslash. Escape the backslash so it
+        // decodes back to the original control code instead of failing JSON.
+        out.push('\\');
+        out.push('\\');
+        index += 1;
     }
-    let value: Value = serde_json::from_str(&raw[start..=end]).ok()?;
+    out
+}
+
+fn parse_translation_map(raw: &str) -> Option<HashMap<String, String>> {
+    let repaired = repair_json_escapes(raw);
+    let value: Value = if let (Some(start), Some(end)) = (repaired.find('{'), repaired.rfind('}')) {
+        if end < start {
+            return None;
+        }
+        serde_json::from_str(&repaired[start..=end]).ok()?
+    } else {
+        // Tolerate a model that omitted only the outer braces.
+        serde_json::from_str(&format!("{{{repaired}}}")).ok()?
+    };
     let object = value.as_object()?;
     let entries = object
         .get("translations")
@@ -1358,6 +1391,11 @@ mod tests {
         assert_eq!(map.get("0").unwrap(), "你好");
         let map = parse_translation_map("{\"translations\":{\"0\":{\"translation\":\"好\"}}}").unwrap();
         assert_eq!(map.get("0").unwrap(), "好");
+        let map = parse_translation_map(r#""0":"你好","1":"世界""#).unwrap();
+        assert_eq!(map.get("1").unwrap(), "世界");
+        let map = parse_translation_map(r#"{"0":"还给你\N[172]","1":"\C[8]你好"}"#).unwrap();
+        assert_eq!(map.get("0").unwrap(), "还给你\\N[172]");
+        assert_eq!(map.get("1").unwrap(), "\\C[8]你好");
         assert!(parse_translation_map("not json").is_none());
     }
 
