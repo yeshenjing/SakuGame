@@ -142,6 +142,9 @@ async function translateAll() {
       progressText.value = `已翻译 ${res.status.translated} / ${res.status.total}`;
       emit("changed");
       if (res.remaining <= 0 || res.batch <= 0 || res.translated <= 0) break;
+      if (config.value?.provider === "bing") {
+        await new Promise((resolve) => window.setTimeout(resolve, 1000));
+      }
     }
     if (cancelRequested.value) {
       emit("toast", "已停止翻译（当前批次已完成）");
@@ -347,7 +350,7 @@ function close() {
           </template>
           <p v-else class="tr-hint">
             使用微软 Edge 的免费网页翻译通道，无需 API Key；请先在 SakuGame 设置里配置可用的网络/代理。
-            该通道为公共接口，批量较大时可能被限流。
+            该通道为公共接口，批量较大时可能被限流；建议每批 100 条，遇到 429/503 会自动重试并退避。
           </p>
           <div class="tr-row">
             <label>每批条数</label>

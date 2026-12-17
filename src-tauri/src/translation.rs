@@ -1022,6 +1022,8 @@ fn request_bing_translations(
     cfg: &TranslationConfig,
     texts: &[String],
 ) -> AppResult<HashMap<String, String>> {
+    const MAX_ATTEMPTS: usize = 5;
+
     let from = microsoft_lang_code(&cfg.source_lang, true);
     let to = microsoft_lang_code(&cfg.target_lang, false);
     let url = format!(
@@ -1030,35 +1032,73 @@ fn request_bing_translations(
         urlencoding::encode(&to)
     );
     let payload: Vec<String> = texts.iter().map(|text| escape_microsoft_text(text)).collect();
-    let response = client
-        .post(&url)
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(
-            serde_json::to_string(&payload)
-                .map_err(|e| AppError::Internal(format!("序列化微软翻译输入失败: {e}")))?,
-        )
-        .send()
-        .map_err(|e| AppError::Network(format!("微软翻译请求失败: {e}")))?;
-    let status = response.status();
-    let text = response
-        .text()
-        .map_err(|e| AppError::Network(format!("读取微软翻译响应失败: {e}")))?;
-    if !status.is_success() {
-        return Err(AppError::Network(format!(
-            "微软翻译接口 HTTP {}: {}",
-            status.as_u16(),
-            snippet(&text)
-        )));
+    let payload = serde_json::to_string(&payload)
+        .map_err(|e| AppError::Internal(format!("序列化微软翻译输入失败: {e}")))?;
+    let mut last_error = String::new();
+    for attempt in 0..MAX_ATTEMPTS {
+        let response = match client
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(payload.clone())
+            .send()
+        {
+            Ok(response) => response,
+            Err(error) => {
+                last_error = format!("微软翻译请求失败: {error}");
+                if attempt + 1 >= MAX_ATTEMPTS {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(1u64 << attempt.min(3)));
+                continue;
+            }
+        };
+        let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok());
+        let text = response
+            .text()
+            .map_err(|e| AppError::Network(format!("读取微软翻译响应失败: {e}")))?;
+        if !status.is_success() {
+            let retryable = status.as_u16() == 429 || status.is_server_error();
+            if retryable && attempt + 1 < MAX_ATTEMPTS {
+                let backoff = 1u64 << attempt.min(3);
+                let seconds = retry_after.unwrap_or(backoff).clamp(1, 30);
+                std::thread::sleep(Duration::from_secs(seconds));
+                continue;
+            }
+            if retryable {
+                return Err(AppError::Network(format!(
+                    "微软翻译接口 HTTP {}（可能被限流或风控），已重试 {} 次；请稍后重试，或把每批条数调小/减少同时翻译的游戏",
+                    status.as_u16(),
+                    MAX_ATTEMPTS
+                )));
+            }
+            return Err(AppError::Network(format!(
+                "微软翻译接口 HTTP {}: {}",
+                status.as_u16(),
+                snippet(&text)
+            )));
+        }
+        return parse_bing_response(&text, texts.len());
     }
+    Err(AppError::Network(format!(
+        "{last_error}（已重试 {MAX_ATTEMPTS} 次）"
+    )))
+}
+
+fn parse_bing_response(text: &str, expected_len: usize) -> AppResult<HashMap<String, String>> {
     let value: Value = serde_json::from_str(&text)
         .map_err(|_| AppError::Network(format!("微软翻译接口返回的不是 JSON: {}", snippet(&text))))?;
     let items = value
         .as_array()
         .ok_or_else(|| AppError::Network(format!("微软翻译返回格式异常: {}", snippet(&text))))?;
-    if items.len() != texts.len() {
+    if items.len() != expected_len {
         return Err(AppError::Network(format!(
             "微软翻译返回条数不一致：期望 {}，实际 {}",
-            texts.len(),
+            expected_len,
             items.len()
         )));
     }
