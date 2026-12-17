@@ -46,6 +46,7 @@ import type {
   TagItem,
   TranslationBatchResult,
   TranslationConfig,
+  TranslationImportResult,
   TranslationStatus,
   TransferPreflight,
   TransferProgressEvent,
@@ -397,6 +398,8 @@ export const api = {
     invoke<TranslationStatus>("translation_restore", { gameId }),
   translationTest: (config: TranslationConfig) =>
     invoke<string>("translation_test", { config }),
+  translationImportMtool: (gameId: number, path: string, overwrite: boolean) =>
+    invoke<TranslationImportResult>("translation_import_mtool", { gameId, path, overwrite }),
 };
 
 export function onScanProgress(cb: (p: ScanProgress) => void): Promise<UnlistenFn> {

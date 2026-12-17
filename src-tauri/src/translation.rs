@@ -182,6 +182,17 @@ pub struct TranslationBatchResult {
     pub status: TranslationStatus,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct TranslationImportResult {
+    pub file: String,
+    pub total_mtool: usize,
+    pub usable: usize,
+    pub matched: usize,
+    pub updated: usize,
+    pub skipped: usize,
+    pub status: TranslationStatus,
+}
+
 #[derive(Debug, Clone)]
 struct EngineInfo {
     engine: &'static str,
@@ -898,6 +909,150 @@ pub fn restore(db: &Db, root: &Path) -> AppResult<TranslationStatus> {
     make_status(root, &cfg.target_lang, Some(&engine), Some(&project))
 }
 
+fn mtool_is_usable(key: &str, value: &str) -> bool {
+    let target = value.trim();
+    !target.is_empty() && target != key.trim()
+}
+
+fn mtool_target(value: &Value) -> Option<String> {
+    if let Some(text) = value.as_str() {
+        return Some(text.to_string());
+    }
+    let object = value.as_object()?;
+    ["translation", "target", "text"]
+        .iter()
+        .find_map(|key| object.get(*key).and_then(Value::as_str))
+        .map(ToOwned::to_owned)
+}
+
+fn parse_mtool_map(raw: &str) -> AppResult<HashMap<String, String>> {
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let value: Value = serde_json::from_str(text)
+        .map_err(|e| AppError::InvalidInput(format!("MTool 翻译文件不是有效 JSON: {e}")))?;
+    let object = value.as_object().ok_or_else(|| {
+        AppError::InvalidInput("MTool 翻译文件顶层必须是 { 原文: 译文 } 对象".into())
+    })?;
+    let source = object
+        .get("translations")
+        .and_then(Value::as_object)
+        .unwrap_or(object);
+    let mut map = HashMap::new();
+    for (key, value) in source {
+        if let Some(target) = mtool_target(value) {
+            map.insert(key.clone(), target);
+        }
+    }
+    if map.is_empty() {
+        return Err(AppError::InvalidInput(
+            "MTool 翻译文件为空，或格式不是 { 原文: 译文 }".into(),
+        ));
+    }
+    Ok(map)
+}
+
+fn normalize_mtool_key(value: &str) -> String {
+    value.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn apply_mtool_map(
+    project: &mut TranslationProject,
+    map: &HashMap<String, String>,
+    overwrite: bool,
+) -> (usize, usize, usize) {
+    let mut exact: HashMap<&str, &str> = HashMap::new();
+    let mut normalized: HashMap<String, &str> = HashMap::new();
+    for (key, value) in map {
+        if !mtool_is_usable(key, value) {
+            continue;
+        }
+        exact.insert(key.as_str(), value.as_str());
+        normalized.insert(normalize_mtool_key(key), value.as_str());
+    }
+
+    let mut matched = 0usize;
+    let mut updated = 0usize;
+    let mut skipped = 0usize;
+    for entry in &mut project.entries {
+        let target = exact
+            .get(entry.source.as_str())
+            .copied()
+            .or_else(|| normalized.get(&normalize_mtool_key(&entry.source)).copied());
+        let Some(target) = target else {
+            continue;
+        };
+        matched += 1;
+        if !overwrite && !entry.target.trim().is_empty() {
+            skipped += 1;
+            continue;
+        }
+        if entry.target == target {
+            skipped += 1;
+            continue;
+        }
+        entry.target = target.to_string();
+        updated += 1;
+    }
+    (matched, updated, skipped)
+}
+
+pub fn import_mtool(
+    db: &Db,
+    root: &Path,
+    file: &Path,
+    overwrite: bool,
+) -> AppResult<TranslationImportResult> {
+    let cfg = load_config(db)?;
+    validate_language(&cfg.target_lang)?;
+    if !file.is_file() {
+        return Err(AppError::InvalidInput(format!(
+            "找不到 MTool 翻译文件：{}",
+            file.display()
+        )));
+    }
+    let raw = fs::read_to_string(file).map_err(|e| {
+        AppError::InvalidInput(format!("读取 MTool 翻译文件失败 {}: {e}", file.display()))
+    })?;
+    let map = parse_mtool_map(&raw)?;
+    let total_mtool = map.len();
+    let usable = map
+        .iter()
+        .filter(|(key, value)| mtool_is_usable(key, value))
+        .count();
+    if usable == 0 {
+        return Err(AppError::InvalidInput(
+            "MTool 文件中没有可导入的译文（译文为空或与原文相同）".into(),
+        ));
+    }
+
+    let engine = detect_engine(root)
+        .ok_or_else(|| AppError::InvalidInput("暂不支持该游戏引擎的文本翻译（目前支持 RPG Maker MV/MZ）".into()))?;
+    if load_project_optional(root, &cfg.target_lang)?.is_none() {
+        extract(db, root)?;
+    }
+    let mut project = load_project(root, &cfg.target_lang)?;
+    if project.engine != engine.engine {
+        return Err(AppError::InvalidInput(
+            "翻译工程与当前游戏的引擎不一致，请重新提取文本".into(),
+        ));
+    }
+    let (matched, updated, skipped) = apply_mtool_map(&mut project, &map, overwrite);
+    if updated > 0 {
+        project.applied_at = None;
+        project.updated_at = now();
+        save_project(root, &project)?;
+    }
+    let status = make_status(root, &cfg.target_lang, Some(&engine), Some(&project))?;
+    Ok(TranslationImportResult {
+        file: file.to_string_lossy().to_string(),
+        total_mtool,
+        usable,
+        matched,
+        updated,
+        skipped,
+        status,
+    })
+}
+
 fn client_for(db: &Db, cfg: &TranslationConfig) -> AppResult<Client> {
     if cfg.provider == "online" || cfg.provider == "bing" {
         let network = metadata::get_network_config(db)?;
@@ -1445,6 +1600,61 @@ mod tests {
         assert_eq!(map.get("0").unwrap(), "还给你\\N[172]");
         assert_eq!(map.get("1").unwrap(), "\\C[8]你好");
         assert!(parse_translation_map("not json").is_none());
+    }
+
+    #[test]
+    fn parses_and_applies_mtool_map() {
+        let map = parse_mtool_map(
+            "\u{feff}{\"translations\":{\"こんにちは\":\"你好\",\"Hello\":\"你好世界\",\"Same\":\"Same\",\"Empty\":\"\",\"line1\\r\\nline2\":\"换行\"}}",
+        )
+        .unwrap();
+        assert_eq!(map.get("こんにちは").unwrap(), "你好");
+        let mut project = TranslationProject {
+            version: PROJECT_VERSION,
+            engine: "mv".into(),
+            target_lang: "zh-CN".into(),
+            data_dir: "www/data".into(),
+            created_at: "t".into(),
+            updated_at: "t".into(),
+            applied_at: None,
+            entries: vec![
+                TranslationEntry {
+                    file: "Map001.json".into(),
+                    pointer: "/0".into(),
+                    source: "こんにちは".into(),
+                    target: String::new(),
+                    kind: "dialogue".into(),
+                },
+                TranslationEntry {
+                    file: "Map001.json".into(),
+                    pointer: "/1".into(),
+                    source: "Hello".into(),
+                    target: "旧译".into(),
+                    kind: "dialogue".into(),
+                },
+                TranslationEntry {
+                    file: "Map001.json".into(),
+                    pointer: "/2".into(),
+                    source: "Same".into(),
+                    target: String::new(),
+                    kind: "dialogue".into(),
+                },
+                TranslationEntry {
+                    file: "Map001.json".into(),
+                    pointer: "/3".into(),
+                    source: "line1\nline2".into(),
+                    target: String::new(),
+                    kind: "dialogue".into(),
+                },
+            ],
+        };
+        assert_eq!(apply_mtool_map(&mut project, &map, false), (3, 2, 1));
+        assert_eq!(project.entries[0].target, "你好");
+        assert_eq!(project.entries[1].target, "旧译");
+        assert_eq!(project.entries[2].target, "");
+        assert_eq!(project.entries[3].target, "换行");
+        assert_eq!(apply_mtool_map(&mut project, &map, true), (3, 1, 2));
+        assert_eq!(project.entries[1].target, "你好世界");
     }
 
     #[test]

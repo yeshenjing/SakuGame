@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
+import { openDialog } from "@tauri-apps/plugin-dialog";
 import { api, errorText } from "../api";
 import { askConfirm } from "../confirm";
 import type { TranslationConfig, TranslationStatus } from "../types";
@@ -22,6 +23,8 @@ const extracting = ref(false);
 const translating = ref(false);
 const applying = ref(false);
 const restoring = ref(false);
+const importing = ref(false);
+const overwriteMtool = ref(true);
 const testing = ref(false);
 const cancelRequested = ref(false);
 const errorMsg = ref("");
@@ -30,7 +33,9 @@ const testMsg = ref("");
 const testError = ref(false);
 let loadSeq = 0;
 
-const busy = computed(() => extracting.value || translating.value || applying.value || restoring.value);
+const busy = computed(
+  () => extracting.value || translating.value || applying.value || restoring.value || importing.value,
+);
 const providerLabel = computed(() => {
   if (config.value?.provider === "bing") return "必应免费翻译";
   if (config.value?.provider === "online") return "在线接口";
@@ -209,6 +214,39 @@ async function restoreOriginal() {
   }
 }
 
+async function importMtool() {
+  if (!status.value?.supported || busy.value) return;
+  let picked: string | string[] | null;
+  try {
+    picked = await openDialog({
+      multiple: false,
+      title: "选择 MTool 翻译文件（ManualTransFile.json / Tradata.json）",
+      filters: [{ name: "MTool JSON", extensions: ["json"] }],
+    });
+  } catch (e) {
+    emit("toast", errorText(e), true);
+    return;
+  }
+  if (typeof picked !== "string") return;
+  if (!(await saveConfig(false))) return;
+  importing.value = true;
+  errorMsg.value = "";
+  progressText.value = "正在导入 MTool 翻译…";
+  try {
+    const res = await api.translationImportMtool(props.gameId, picked, overwriteMtool.value);
+    status.value = res.status;
+    emit("changed");
+    const summary = `可用 ${res.usable} 条，匹配 ${res.matched} 条，写入 ${res.updated} 条，跳过 ${res.skipped} 条`;
+    emit("toast", res.updated > 0 ? `MTool 翻译已导入：${summary}` : `MTool 文件未产生更新：${summary}`, res.updated === 0);
+  } catch (e) {
+    errorMsg.value = errorText(e);
+    emit("toast", errorMsg.value, true);
+  } finally {
+    importing.value = false;
+    progressText.value = "";
+  }
+}
+
 async function testConnection() {
   if (!config.value || testing.value) return;
   testing.value = true;
@@ -289,6 +327,13 @@ function close() {
             <button :disabled="busy || !status.applied" @click="restoreOriginal">
               {{ restoring ? "还原中…" : "还原原文" }}
             </button>
+            <button :disabled="busy || !status.supported" @click="importMtool">
+              {{ importing ? "导入中…" : "导入 MTool 翻译" }}
+            </button>
+            <label class="tr-check" title="勾选后用 MTool 译文覆盖已有译文；不勾选只补全空白译文">
+              <input v-model="overwriteMtool" type="checkbox" :disabled="busy" />
+              覆盖已有译文
+            </label>
             <button v-if="translating" class="danger" @click="cancelRequested = true">
               停止
             </button>
@@ -297,6 +342,8 @@ function close() {
           <p class="tr-hint">
             翻译结果先写入独立工程；只有点击“应用到游戏”才改写游戏数据，应用前会自动备份原文。
             应用或还原前请先关闭游戏。
+            可导入 MTool 的 ManualTransFile.json / Tradata.json（{ 原文: 译文 } 扁平 JSON）；
+            导入只改翻译工程，不会直接修改游戏文件。
           </p>
         </template>
 
@@ -459,6 +506,17 @@ function close() {
   flex-wrap: wrap;
   gap: 8px;
   margin-bottom: 8px;
+}
+.tr-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-faint);
+  user-select: none;
+}
+.tr-check input {
+  margin: 0;
 }
 .tr-progress {
   font-size: 12px;

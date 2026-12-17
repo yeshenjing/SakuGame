@@ -967,3 +967,13 @@ export interface TranslationBatchResult {
   total: number;
   status: TranslationStatus;
 }
+
+export interface TranslationImportResult {
+  file: string;
+  total_mtool: number;
+  usable: number;
+  matched: number;
+  updated: number;
+  skipped: number;
+  status: TranslationStatus;
+}
