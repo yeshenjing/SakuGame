@@ -10,6 +10,7 @@ use crate::models::ScanProgress;
 use crate::play_monitor::PlayMonitor;
 use crate::scanner::ScanControl;
 use crate::transfer::TransferEngine;
+use crate::translation::TranslationRunner;
 
 pub struct AppState {
     pub db: Arc<Db>,
@@ -22,6 +23,8 @@ pub struct AppState {
     /// v0.3.0：元数据抓取取消标志 & 待确认冲突会话
     pub meta_cancel: Arc<AtomicBool>,
     pub meta_sessions: Arc<Mutex<HashMap<String, PendingMetaSession>>>,
+    /// 后台内存常驻翻译任务执行器
+    pub translation: Arc<TranslationRunner>,
 }
 
 impl AppState {
@@ -36,6 +39,7 @@ impl AppState {
             play,
             meta_cancel: Arc::new(AtomicBool::new(false)),
             meta_sessions: Arc::new(Mutex::new(HashMap::new())),
+            translation: Arc::new(TranslationRunner::new()),
         }
     }
 }

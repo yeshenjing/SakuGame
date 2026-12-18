@@ -48,6 +48,7 @@ import type {
   TranslationConfig,
   TranslationExportResult,
   TranslationImportResult,
+  TranslationJobSnapshot,
   TranslationStatus,
   TransferPreflight,
   TransferProgressEvent,
@@ -405,6 +406,11 @@ export const api = {
     invoke<TranslationExportResult>("translation_export_mtool", { gameId, path }),
   translationListLocalModels: (baseUrl: string) =>
     invoke<string[]>("translation_list_local_models", { baseUrl }),
+  translationStartJob: (gameId: number) =>
+    invoke<TranslationJobSnapshot>("translation_start_job", { gameId }),
+  translationJobStatus: (gameId?: number) =>
+    invoke<TranslationJobSnapshot>("translation_job_status", { gameId: gameId ?? null }),
+  translationStopJob: () => invoke<void>("translation_stop_job"),
 };
 
 export function onScanProgress(cb: (p: ScanProgress) => void): Promise<UnlistenFn> {

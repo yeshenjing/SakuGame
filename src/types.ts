@@ -940,7 +940,9 @@ export interface TranslationConfig {
   target_lang: string;
   source_lang: string;
   batch_size: number;
+  free_concurrency: number;
   online_concurrency: number;
+  use_tm: boolean;
   custom_prompt: string;
   local_base_url: string;
   local_model: string;
@@ -961,6 +963,24 @@ export interface TranslationStatus {
   pending: number;
   applied: boolean;
   applied_at: string | null;
+  tm_total: number;
+}
+
+export interface TranslationJobSnapshot {
+  running: boolean;
+  game_id: number | null;
+  done: boolean;
+  cancelled: boolean;
+  error: string | null;
+  total: number;
+  translated: number;
+  pending: number;
+  session_translated: number;
+  tm_hits: number;
+  tm_total: number;
+  elapsed_ms: number;
+  speed_per_sec: number;
+  active_engine: string;
 }
 
 export interface TranslationBatchResult {

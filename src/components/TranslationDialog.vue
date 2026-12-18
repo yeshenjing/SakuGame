@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { api, errorText } from "../api";
 import { askConfirm } from "../confirm";
-import type { TranslationConfig, TranslationStatus } from "../types";
+import type { TranslationConfig, TranslationJobSnapshot, TranslationStatus } from "../types";
 
 const props = defineProps<{
   open: boolean;
@@ -34,6 +34,8 @@ const errorMsg = ref("");
 const progressText = ref("");
 const testMsg = ref("");
 const testError = ref(false);
+const jobSnap = ref<TranslationJobSnapshot | null>(null);
+let pollTimer: number | null = null;
 let loadSeq = 0;
 
 const ONLINE_PRESETS: Record<string, { label: string; baseUrl: string; model: string }> = {
@@ -102,11 +104,77 @@ const busy = computed(
 const providerLabel = computed(() => {
   if (config.value?.provider === "free") {
     if (config.value.free_engine === "google") return "免费翻译（谷歌）";
-    if (config.value.free_engine === "bing") return "免费翻译（必应）";
-    return "免费翻译（谷歌/必应自动切换）";
+    if (config.value.free_engine === "bing") return "免费翻译（必应直连）";
+    return "免费翻译（国内必应直连优先，限流切谷歌）";
   }
   if (config.value?.provider === "online") return "在线 API";
   return "本地模型";
+});
+
+function clearPollTimer() {
+  if (pollTimer !== null) {
+    window.clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function formatJobProgress(snap: TranslationJobSnapshot): string {
+  const pct = snap.total > 0 ? Math.floor((snap.translated / snap.total) * 100) : 0;
+  const tmPart = snap.tm_hits > 0 ? ` · 记忆库秒填 ${snap.tm_hits} 条` : "";
+  const engPart = snap.active_engine ? ` · ${snap.active_engine}` : "";
+  return `已翻译 ${snap.translated} / ${snap.total}（${pct}%，约 ${snap.speed_per_sec.toFixed(1)} 条/秒${tmPart}${engPart}）`;
+}
+
+async function pollJobOnce() {
+  try {
+    const snap = await api.translationJobStatus(props.gameId);
+    jobSnap.value = snap;
+    if (status.value && snap.total > 0) {
+      status.value = {
+        ...status.value,
+        total: snap.total,
+        translated: snap.translated,
+        pending: snap.pending,
+        tm_total: snap.tm_total,
+      };
+    }
+    if (snap.running && snap.game_id === props.gameId) {
+      translating.value = true;
+      progressText.value = formatJobProgress(snap);
+      return;
+    }
+    clearPollTimer();
+    const wasTranslating = translating.value;
+    translating.value = false;
+    if (wasTranslating) {
+      status.value = await api.translationStatus(props.gameId);
+      emit("changed");
+      if (snap.error) {
+        errorMsg.value = snap.error;
+        emit("toast", snap.error, true);
+      } else if (snap.cancelled) {
+        emit("toast", `已停止翻译（已保存 ${snap.translated} / ${snap.total}）`);
+      } else {
+        emit("toast", `翻译完成：${snap.translated} / ${snap.total}（用时 ${(snap.elapsed_ms / 1000).toFixed(1)}s）`);
+      }
+      progressText.value = "";
+    }
+  } catch (e) {
+    clearPollTimer();
+    translating.value = false;
+    errorMsg.value = errorText(e);
+  }
+}
+
+function startPolling() {
+  clearPollTimer();
+  pollTimer = window.setInterval(() => {
+    void pollJobOnce();
+  }, 500);
+}
+
+onBeforeUnmount(() => {
+  clearPollTimer();
 });
 
 async function load() {
@@ -114,14 +182,24 @@ async function load() {
   loading.value = true;
   errorMsg.value = "";
   testMsg.value = "";
+  clearPollTimer();
   try {
-    const [cfg, st] = await Promise.all([
+    const [cfg, st, snap] = await Promise.all([
       api.translationGetConfig(),
       api.translationStatus(props.gameId),
+      api.translationJobStatus(props.gameId),
     ]);
     if (seq !== loadSeq) return;
     config.value = cfg;
     status.value = st;
+    jobSnap.value = snap;
+    if (snap.running && snap.game_id === props.gameId) {
+      translating.value = true;
+      progressText.value = formatJobProgress(snap);
+      startPolling();
+    } else {
+      translating.value = false;
+    }
   } catch (e) {
     if (seq !== loadSeq) return;
     errorMsg.value = errorText(e);
@@ -159,7 +237,9 @@ watch(
 async function saveConfig(showToast = true): Promise<TranslationConfig | null> {
   if (!config.value) return null;
   const batch = Number(config.value.batch_size);
-  config.value.batch_size = Number.isFinite(batch) ? Math.max(1, Math.min(100, Math.round(batch))) : 20;
+  config.value.batch_size = Number.isFinite(batch) ? Math.max(1, Math.min(100, Math.round(batch))) : 50;
+  const freeConc = Number(config.value.free_concurrency);
+  config.value.free_concurrency = Number.isFinite(freeConc) ? Math.max(1, Math.min(12, Math.round(freeConc))) : 6;
   const conc = Number(config.value.online_concurrency);
   config.value.online_concurrency = Number.isFinite(conc) ? Math.max(1, Math.min(10, Math.round(conc))) : 4;
   try {
@@ -200,7 +280,7 @@ async function translateAll() {
   }
   const ok = await askConfirm(
     "开始翻译",
-    `将按“${providerLabel.value}”逐批翻译，每批 ${config.value.batch_size} 条文本，\n目标语言：${config.value.target_lang}。翻译过程不会修改游戏文件，完成后需要手动点“应用到游戏”。`,
+    `将按“${providerLabel.value}”在后台内存并发翻译，每批 ${config.value.batch_size} 条文本，\n目标语言：${config.value.target_lang}。翻译过程不会修改游戏文件，完成后需要手动点“应用到游戏”。`,
     { confirmText: "开始翻译" },
   );
   if (!ok) return;
@@ -208,32 +288,40 @@ async function translateAll() {
   translating.value = true;
   cancelRequested.value = false;
   errorMsg.value = "";
-  progressText.value = "准备翻译…";
-  const startedAt = Date.now();
-  let sessionTranslated = 0;
+  progressText.value = "正在启动后台并发翻译任务…";
   try {
-    while (!cancelRequested.value) {
-      const res = await api.translationTranslateBatch(props.gameId);
-      status.value = res.status;
-      sessionTranslated += res.translated;
-      const pct = res.status.total > 0 ? Math.floor((res.status.translated / res.status.total) * 100) : 0;
-      const elapsedSec = Math.max(1, (Date.now() - startedAt) / 1000);
-      const speed = (sessionTranslated / elapsedSec).toFixed(1);
-      progressText.value = `已翻译 ${res.status.translated} / ${res.status.total}（${pct}%，约 ${speed} 条/秒）`;
+    const snap = await api.translationStartJob(props.gameId);
+    jobSnap.value = snap;
+    if (!snap.running) {
+      translating.value = false;
+      status.value = await api.translationStatus(props.gameId);
       emit("changed");
-      if (res.remaining <= 0 || res.batch <= 0 || res.translated <= 0) break;
+      progressText.value = "";
+      emit(
+        "toast",
+        snap.tm_hits > 0
+          ? `翻译完成！跨游戏记忆库直接命中 ${snap.tm_hits} 条`
+          : `翻译完成：${snap.translated} / ${snap.total}`,
+      );
+      return;
     }
-    if (cancelRequested.value) {
-      emit("toast", "已停止翻译（当前批次已完成）");
-    } else {
-      emit("toast", `翻译完成：${status.value?.translated ?? 0} / ${status.value?.total ?? 0}`);
-    }
+    progressText.value = formatJobProgress(snap);
+    startPolling();
   } catch (e) {
-    errorMsg.value = errorText(e);
-    emit("toast", errorMsg.value, true);
-  } finally {
     translating.value = false;
     progressText.value = "";
+    errorMsg.value = errorText(e);
+    emit("toast", errorMsg.value, true);
+  }
+}
+
+async function stopTranslation() {
+  cancelRequested.value = true;
+  progressText.value = "正在停止并保存已翻译进度…";
+  try {
+    await api.translationStopJob();
+  } catch (e) {
+    emit("toast", errorText(e), true);
   }
 }
 
@@ -367,7 +455,7 @@ async function testConnection() {
 }
 
 function close() {
-  cancelRequested.value = true;
+  clearPollTimer();
   emit("close");
 }
 </script>
@@ -436,7 +524,7 @@ function close() {
               <input v-model="overwriteMtool" type="checkbox" :disabled="busy" />
               覆盖已有译文
             </label>
-            <button v-if="translating" class="danger" @click="cancelRequested = true">
+            <button v-if="translating" class="danger" @click="stopTranslation">
               停止
             </button>
           </section>
@@ -462,10 +550,14 @@ function close() {
           <div v-if="config.provider === 'free'" class="tr-row">
             <label>免费通道</label>
             <select v-model="config.free_engine">
-              <option value="auto">自动切换（谷歌优先，限流自动切必应 · 推荐）</option>
-              <option value="google">仅谷歌免费翻译</option>
-              <option value="bing">仅微软必应免费翻译</option>
+              <option value="auto">自动（国内必应直连优先，限流自动切谷歌 · 推荐）</option>
+              <option value="bing">仅微软必应免费（国内直连）</option>
+              <option value="google">仅谷歌免费翻译（需代理）</option>
             </select>
+          </div>
+          <div v-if="config.provider === 'free'" class="tr-row">
+            <label>免费并发数</label>
+            <input v-model.number="config.free_concurrency" type="number" min="1" max="12" />
           </div>
           <div class="tr-row">
             <label>目标语言</label>
@@ -561,9 +653,16 @@ function close() {
             </p>
           </template>
           <p v-else class="tr-hint">
-            免 API Key 免费翻译，内置 RPG Maker 控制符（\N[1]、\C[2]、%1 等）自动保护与多轮批量落盘。
-            推荐“自动切换”：默认走谷歌免费接口，遇限流或网络异常自动无缝切到微软必应通道；请在 SakuGame 设置里按需配置代理。
+            免 API Key 高速免费翻译：默认走微软必应国内直连 6 路并发（无需翻墙），遇限流/异常自动熔断切换谷歌；
+            内置 RPG Maker 控制符保护与后台内存流水线（每 10 秒自动存盘保护外接机械盘）。
           </p>
+          <div class="tr-row">
+            <label>翻译记忆库</label>
+            <label class="tr-check" title="自动复用之前翻译过的通用词条与对话，多款 MV/MZ 游戏越翻越快">
+              <input v-model="config.use_tm" type="checkbox" :disabled="busy" />
+              启用跨游戏翻译记忆复用（当前已缓存 {{ status?.tm_total ?? 0 }} 条）
+            </label>
+          </div>
           <div class="tr-row">
             <label>每批条数</label>
             <input v-model.number="config.batch_size" type="number" min="1" max="100" />

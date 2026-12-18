@@ -3,10 +3,11 @@
 //! 翻译工程保存在游戏目录的 `.saku/translations/<target_lang>.json`，
 //! 应用翻译前会自动把游戏原始数据备份到 `.saku/backups/<target_lang>/`。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -21,14 +22,17 @@ use crate::metadata;
 
 const CONFIG_KEY: &str = "translation_config";
 const PROJECT_VERSION: u32 = 1;
-const DEFAULT_BATCH_SIZE: usize = 20;
+const DEFAULT_BATCH_SIZE: usize = 50;
+const DEFAULT_FREE_CONCURRENCY: usize = 6;
 const DEFAULT_ONLINE_CONCURRENCY: usize = 4;
 const CLIENT_TIMEOUT_SECS: u64 = 300;
-const FREE_MAX_BATCH_CHARS: usize = 3500;
+const FREE_MAX_BATCH_CHARS: usize = 4500;
 const LLM_MAX_BATCH_CHARS: usize = 2000;
 const LOCAL_MAX_BATCH_CHARS: usize = 1200;
 const FREE_ROUNDS_PER_CALL: usize = 4;
 const FREE_ROUND_BUDGET_SECS: u64 = 12;
+const CHECKPOINT_INTERVAL_SECS: u64 = 10;
+const CHECKPOINT_ENTRIES_THRESHOLD: usize = 1500;
 const GOOGLE_BATCH_SEP: &str = "XSAKUSEPX";
 
 const DATABASE_FILES: &[&str] = &[
@@ -52,7 +56,9 @@ pub struct TranslationConfig {
     pub target_lang: String,
     pub source_lang: String,
     pub batch_size: usize,
+    pub free_concurrency: usize,
     pub online_concurrency: usize,
+    pub use_tm: bool,
     pub custom_prompt: String,
     pub local_base_url: String,
     pub local_model: String,
@@ -70,7 +76,9 @@ impl Default for TranslationConfig {
             target_lang: "zh-CN".to_string(),
             source_lang: "auto".to_string(),
             batch_size: DEFAULT_BATCH_SIZE,
+            free_concurrency: DEFAULT_FREE_CONCURRENCY,
             online_concurrency: DEFAULT_ONLINE_CONCURRENCY,
+            use_tm: true,
             custom_prompt: String::new(),
             local_base_url: "http://127.0.0.1:11434/v1".to_string(),
             local_model: "qwen2.5:7b".to_string(),
@@ -115,6 +123,10 @@ impl TranslationConfig {
             self.batch_size = DEFAULT_BATCH_SIZE;
         }
         self.batch_size = self.batch_size.clamp(1, 100);
+        if self.free_concurrency == 0 {
+            self.free_concurrency = DEFAULT_FREE_CONCURRENCY;
+        }
+        self.free_concurrency = self.free_concurrency.clamp(1, 12);
         if self.online_concurrency == 0 {
             self.online_concurrency = DEFAULT_ONLINE_CONCURRENCY;
         }
@@ -205,6 +217,25 @@ pub struct TranslationStatus {
     pub pending: usize,
     pub applied: bool,
     pub applied_at: Option<String>,
+    pub tm_total: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TranslationJobSnapshot {
+    pub running: bool,
+    pub game_id: Option<i64>,
+    pub done: bool,
+    pub cancelled: bool,
+    pub error: Option<String>,
+    pub total: usize,
+    pub translated: usize,
+    pub pending: usize,
+    pub session_translated: usize,
+    pub tm_hits: usize,
+    pub tm_total: usize,
+    pub elapsed_ms: u64,
+    pub speed_per_sec: f64,
+    pub active_engine: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -375,10 +406,102 @@ fn save_project(root: &Path, project: &TranslationProject) -> AppResult<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let text = serde_json::to_string_pretty(project)
+    let bytes = serde_json::to_vec(project)
         .map_err(|e| AppError::Internal(format!("保存翻译工程失败: {e}")))?;
-    fs::write(&path, text)?;
+    write_atomic(&path, &bytes)?;
     Ok(())
+}
+
+fn ensure_tm_table(db: &Db) -> AppResult<()> {
+    db.with(|conn| {
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS translation_memory (
+                target_lang TEXT NOT NULL,
+                source      TEXT NOT NULL,
+                target      TEXT NOT NULL,
+                updated_at  TEXT NOT NULL,
+                PRIMARY KEY (target_lang, source)
+            )",
+            [],
+        )?;
+        Ok(())
+    })
+}
+
+fn tm_count(db: &Db, target_lang: &str) -> AppResult<usize> {
+    ensure_tm_table(db)?;
+    db.with(|conn| {
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM translation_memory WHERE target_lang = ?1",
+            [target_lang],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    })
+}
+
+fn tm_lookup_project(db: &Db, project: &mut TranslationProject) -> AppResult<usize> {
+    ensure_tm_table(db)?;
+    let lang = project.target_lang.clone();
+    let cached: HashMap<String, String> = db.with(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT source, target FROM translation_memory WHERE target_lang = ?1",
+        )?;
+        let rows = stmt.query_map([&lang], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            if let Ok((s, t)) = row {
+                if !t.trim().is_empty() {
+                    map.insert(s, t);
+                }
+            }
+        }
+        Ok(map)
+    })?;
+    if cached.is_empty() {
+        return Ok(0);
+    }
+    let mut hits = 0usize;
+    for entry in &mut project.entries {
+        if !entry.target.trim().is_empty() {
+            continue;
+        }
+        if let Some(target) = cached.get(&entry.source) {
+            entry.target = target.clone();
+            hits += 1;
+        }
+    }
+    Ok(hits)
+}
+
+fn tm_store_pairs(db: &Db, target_lang: &str, pairs: &[(String, String)]) -> AppResult<usize> {
+    if pairs.is_empty() {
+        return Ok(0);
+    }
+    ensure_tm_table(db)?;
+    let ts = now();
+    let lang = target_lang.to_string();
+    db.with_mut(|conn| {
+        let tx = conn.transaction()?;
+        let mut written = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO translation_memory (target_lang, source, target, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (src, dst) in pairs {
+                if src.trim().is_empty() || dst.trim().is_empty() || src.trim() == dst.trim() {
+                    continue;
+                }
+                stmt.execute(rusqlite::params![&lang, src, dst, &ts])?;
+                written += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(written)
+    })
 }
 
 fn make_status(
@@ -386,6 +509,16 @@ fn make_status(
     target_lang: &str,
     engine: Option<&EngineInfo>,
     project: Option<&TranslationProject>,
+) -> AppResult<TranslationStatus> {
+    make_status_with_tm(root, target_lang, engine, project, 0)
+}
+
+fn make_status_with_tm(
+    root: &Path,
+    target_lang: &str,
+    engine: Option<&EngineInfo>,
+    project: Option<&TranslationProject>,
+    tm_total: usize,
 ) -> AppResult<TranslationStatus> {
     let path = project_path(root, target_lang)?;
     let total = project.map(|p| p.entries.len()).unwrap_or(0);
@@ -416,6 +549,7 @@ fn make_status(
         pending: total.saturating_sub(translated),
         applied: project.and_then(|p| p.applied_at.as_ref()).is_some(),
         applied_at: project.and_then(|p| p.applied_at.clone()),
+        tm_total,
     })
 }
 
@@ -423,7 +557,8 @@ pub fn status(db: &Db, root: &Path) -> AppResult<TranslationStatus> {
     let cfg = load_config(db)?;
     let engine = detect_engine(root);
     let project = load_project_optional(root, &cfg.target_lang)?;
-    make_status(root, &cfg.target_lang, engine.as_ref(), project.as_ref())
+    let tm_total = tm_count(db, &cfg.target_lang).unwrap_or(0);
+    make_status_with_tm(root, &cfg.target_lang, engine.as_ref(), project.as_ref(), tm_total)
 }
 
 fn read_json_file(path: &Path) -> AppResult<(Value, bool)> {
@@ -533,7 +668,49 @@ fn set_pointer(root: &mut Value, path: &str, value: Value) -> bool {
 
 fn is_translatable_text(text: &str) -> bool {
     let trimmed = text.trim();
-    !trimmed.is_empty() && trimmed.chars().any(|c| c.is_alphanumeric())
+    if trimmed.is_empty() {
+        return false;
+    }
+    let stripped = control_code_regex().replace_all(trimmed, "");
+    let clean = stripped.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    let mut has_alnum = false;
+    let mut has_non_digit_alnum = false;
+    for ch in clean.chars() {
+        if ch.is_alphanumeric() {
+            has_alnum = true;
+            if !ch.is_ascii_digit() {
+                has_non_digit_alnum = true;
+            }
+        }
+    }
+    if !has_alnum || !has_non_digit_alnum {
+        return false;
+    }
+    let lower = clean.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("www.") {
+        return false;
+    }
+    // Skip asset filenames and snake_case code identifiers (no whitespace, pure ASCII).
+    if !clean.chars().any(char::is_whitespace) && clean.is_ascii() {
+        const ASSET_EXTS: &[&str] = &[
+            ".png", ".jpg", ".jpeg", ".webp", ".ogg", ".wav", ".mp3", ".m4a",
+            ".json", ".js", ".rpgmvp", ".rpgmvo", ".png_", ".ogg_",
+        ];
+        if ASSET_EXTS.iter().any(|ext| lower.ends_with(ext)) {
+            return false;
+        }
+        if clean.contains('_')
+            && clean
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn push_entry(
@@ -1072,8 +1249,17 @@ pub fn import_mtool(
         project.applied_at = None;
         project.updated_at = now();
         save_project(root, &project)?;
+        if cfg.use_tm {
+            let pairs: Vec<(String, String)> = map
+                .iter()
+                .filter(|(k, v)| mtool_is_usable(k, v))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let _ = tm_store_pairs(db, &cfg.target_lang, &pairs);
+        }
     }
-    let status = make_status(root, &cfg.target_lang, Some(&engine), Some(&project))?;
+    let tm_total = tm_count(db, &cfg.target_lang).unwrap_or(0);
+    let status = make_status_with_tm(root, &cfg.target_lang, Some(&engine), Some(&project), tm_total)?;
     Ok(TranslationImportResult {
         file: file.to_string_lossy().to_string(),
         total_mtool,
@@ -1472,11 +1658,71 @@ fn request_bing_translations_adaptive(
     }
 }
 
-fn request_free_translations(
-    client: &Client,
+fn build_direct_client(timeout_secs: u64) -> AppResult<Client> {
+    Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 Edg/126.0.0.0")
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()
+        .map_err(|e| AppError::Network(format!("创建直连翻译客户端失败: {e}")))
+}
+
+#[derive(Default)]
+struct ChannelHealth {
+    bing_cooldown_until: Option<Instant>,
+    google_cooldown_until: Option<Instant>,
+}
+
+impl ChannelHealth {
+    fn bing_available(&self) -> bool {
+        self.bing_cooldown_until
+            .map(|until| Instant::now() >= until)
+            .unwrap_or(true)
+    }
+
+    fn google_available(&self) -> bool {
+        self.google_cooldown_until
+            .map(|until| Instant::now() >= until)
+            .unwrap_or(true)
+    }
+
+    fn cool_bing(&mut self, secs: u64) {
+        self.bing_cooldown_until = Some(Instant::now() + Duration::from_secs(secs));
+    }
+
+    fn cool_google(&mut self, secs: u64) {
+        self.google_cooldown_until = Some(Instant::now() + Duration::from_secs(secs));
+    }
+}
+
+fn request_bing_direct_or_proxy(
+    direct_client: &Client,
+    proxy_client: &Client,
     cfg: &TranslationConfig,
     texts: &[String],
 ) -> AppResult<HashMap<String, String>> {
+    // Microsoft Edge translation works directly in China (~500ms); fall back to proxy client only if direct fails.
+    match request_bing_translations_adaptive(direct_client, cfg, texts) {
+        Ok(res) => Ok(res),
+        Err(direct_err) => {
+            let msg = direct_err.to_string();
+            let is_rate_limit = msg.contains("HTTP 429") || msg.contains("HTTP 503");
+            if is_rate_limit {
+                return Err(direct_err);
+            }
+            request_bing_translations_adaptive(proxy_client, cfg, texts).map_err(|_| direct_err)
+        }
+    }
+}
+
+fn request_free_translations_pooled(
+    direct_client: &Client,
+    proxy_client: &Client,
+    cfg: &TranslationConfig,
+    texts: &[String],
+    health: Option<&Arc<Mutex<ChannelHealth>>>,
+) -> AppResult<(HashMap<String, String>, &'static str)> {
     let mut protected_texts = Vec::with_capacity(texts.len());
     let mut saved_codes = Vec::with_capacity(texts.len());
     for text in texts {
@@ -1485,22 +1731,72 @@ fn request_free_translations(
         saved_codes.push(codes);
     }
 
-    let raw_map = match cfg.free_engine.as_str() {
-        "google" => request_google_translations_adaptive(client, cfg, &protected_texts)?,
-        "bing" => request_bing_translations_adaptive(client, cfg, &protected_texts)?,
-        _ => match request_google_translations_adaptive(client, cfg, &protected_texts) {
-            Ok(res) => res,
-            Err(google_err) => {
-                match request_bing_translations_adaptive(client, cfg, &protected_texts) {
-                    Ok(res) => res,
+    let (raw_map, used_engine) = match cfg.free_engine.as_str() {
+        "google" => (
+            request_google_translations_adaptive(proxy_client, cfg, &protected_texts)?,
+            "谷歌免费",
+        ),
+        "bing" => (
+            request_bing_direct_or_proxy(direct_client, proxy_client, cfg, &protected_texts)?,
+            "必应直连",
+        ),
+        _ => {
+            // CN-first auto routing with circuit breaker:
+            // Primary: Bing direct (works without VPN in CN at high concurrency).
+            // Secondary: Google (only if not cooled down by timeout/429).
+            let (bing_ok, google_ok) = health
+                .and_then(|h| h.lock().ok().map(|g| (g.bing_available(), g.google_available())))
+                .unwrap_or((true, true));
+
+            if bing_ok || !google_ok {
+                match request_bing_direct_or_proxy(direct_client, proxy_client, cfg, &protected_texts) {
+                    Ok(res) => (res, "必应直连"),
                     Err(bing_err) => {
-                        return Err(AppError::Network(format!(
-                            "免费翻译双通道均失败（谷歌：{google_err}；必应：{bing_err}）"
-                        )));
+                        if let Some(h) = health {
+                            if let Ok(mut g) = h.lock() {
+                                g.cool_bing(5);
+                            }
+                        }
+                        if google_ok {
+                            match request_google_translations_adaptive(proxy_client, cfg, &protected_texts) {
+                                Ok(res) => (res, "谷歌免费"),
+                                Err(google_err) => {
+                                    if let Some(h) = health {
+                                        if let Ok(mut g) = h.lock() {
+                                            g.cool_google(60);
+                                        }
+                                    }
+                                    return Err(AppError::Network(format!(
+                                        "免费翻译双通道均失败（必应：{bing_err}；谷歌：{google_err}）"
+                                    )));
+                                }
+                            }
+                        } else {
+                            return Err(bing_err);
+                        }
+                    }
+                }
+            } else {
+                match request_google_translations_adaptive(proxy_client, cfg, &protected_texts) {
+                    Ok(res) => (res, "谷歌免费"),
+                    Err(google_err) => {
+                        if let Some(h) = health {
+                            if let Ok(mut g) = h.lock() {
+                                g.cool_google(60);
+                            }
+                        }
+                        match request_bing_direct_or_proxy(direct_client, proxy_client, cfg, &protected_texts) {
+                            Ok(res) => (res, "必应直连"),
+                            Err(bing_err) => {
+                                return Err(AppError::Network(format!(
+                                    "免费翻译双通道均失败（谷歌：{google_err}；必应：{bing_err}）"
+                                )));
+                            }
+                        }
                     }
                 }
             }
-        },
+        }
     };
 
     let mut restored = HashMap::with_capacity(raw_map.len());
@@ -1510,7 +1806,17 @@ fn request_free_translations(
             restored.insert(key, restore_control_codes(translated, codes));
         }
     }
-    Ok(restored)
+    Ok((restored, used_engine))
+}
+
+fn request_free_translations(
+    client: &Client,
+    cfg: &TranslationConfig,
+    texts: &[String],
+) -> AppResult<HashMap<String, String>> {
+    let direct_client = build_direct_client(45).unwrap_or_else(|_| client.clone());
+    let (map, _) = request_free_translations_pooled(&direct_client, client, cfg, texts, None)?;
+    Ok(map)
 }
 
 fn microsoft_lang_code(code: &str, source: bool) -> String {
@@ -2167,6 +2473,461 @@ pub fn list_local_models(base_url: &str) -> AppResult<Vec<String>> {
     Ok(parse_model_list_response(&text))
 }
 
+#[derive(Default)]
+struct RunnerState {
+    running: bool,
+    game_id: Option<i64>,
+    done: bool,
+    cancelled: bool,
+    error: Option<String>,
+    total: usize,
+    translated: usize,
+    pending: usize,
+    session_translated: usize,
+    tm_hits: usize,
+    active_engine: String,
+    started_at: Option<Instant>,
+    finished_elapsed_ms: u64,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+impl RunnerState {
+    fn to_snapshot(&self, tm_total: usize) -> TranslationJobSnapshot {
+        let elapsed_ms = if self.running {
+            self.started_at
+                .map(|s| s.elapsed().as_millis() as u64)
+                .unwrap_or(0)
+        } else {
+            self.finished_elapsed_ms
+        };
+        let secs = (elapsed_ms as f64) / 1000.0;
+        let speed_per_sec = if secs > 0.05 {
+            ((self.session_translated as f64 / secs) * 10.0).round() / 10.0
+        } else {
+            0.0
+        };
+        TranslationJobSnapshot {
+            running: self.running,
+            game_id: self.game_id,
+            done: self.done,
+            cancelled: self.cancelled,
+            error: self.error.clone(),
+            total: self.total,
+            translated: self.translated,
+            pending: self.pending,
+            session_translated: self.session_translated,
+            tm_hits: self.tm_hits,
+            tm_total,
+            elapsed_ms,
+            speed_per_sec,
+            active_engine: self.active_engine.clone(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct TranslationRunner {
+    inner: Arc<Mutex<RunnerState>>,
+}
+
+impl TranslationRunner {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn request_stop(&self) {
+        if let Ok(state) = self.inner.lock() {
+            state.cancel_flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub fn snapshot(&self, db: &Db, game_id: Option<i64>) -> AppResult<TranslationJobSnapshot> {
+        let cfg = load_config(db)?;
+        let tm_total = tm_count(db, &cfg.target_lang).unwrap_or(0);
+        let state = self
+            .inner
+            .lock()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        if let Some(req_id) = game_id {
+            if state.game_id != Some(req_id) {
+                return Ok(TranslationJobSnapshot {
+                    running: state.running,
+                    game_id: state.game_id,
+                    done: false,
+                    cancelled: false,
+                    error: None,
+                    total: 0,
+                    translated: 0,
+                    pending: 0,
+                    session_translated: 0,
+                    tm_hits: 0,
+                    tm_total,
+                    elapsed_ms: 0,
+                    speed_per_sec: 0.0,
+                    active_engine: state.active_engine.clone(),
+                });
+            }
+        }
+        Ok(state.to_snapshot(tm_total))
+    }
+
+    pub fn start_job(
+        &self,
+        db: Arc<Db>,
+        game_id: i64,
+        root: PathBuf,
+    ) -> AppResult<TranslationJobSnapshot> {
+        let cfg = load_config(&db)?;
+        validate_config(&cfg)?;
+        let _engine = detect_engine(&root).ok_or_else(|| {
+            AppError::InvalidInput("暂不支持该游戏引擎的文本翻译（目前支持 RPG Maker MV/MZ）".into())
+        })?;
+        let mut project = load_project(&root, &cfg.target_lang)?;
+
+        {
+            let state = self
+                .inner
+                .lock()
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            if state.running {
+                return Err(AppError::InvalidInput(
+                    "已有翻译任务正在运行，请等待完成或先点击停止".into(),
+                ));
+            }
+        }
+
+        let tm_hits = if cfg.use_tm {
+            tm_lookup_project(&db, &mut project).unwrap_or(0)
+        } else {
+            0
+        };
+        let total = project.entries.len();
+        let initial_translated = project
+            .entries
+            .iter()
+            .filter(|e| !e.target.trim().is_empty())
+            .count();
+        let initial_pending = total.saturating_sub(initial_translated);
+
+        let (worker_count, max_chars, initial_engine_label) = match cfg.provider.as_str() {
+            "free" => (
+                cfg.free_concurrency.clamp(1, 12),
+                FREE_MAX_BATCH_CHARS,
+                match cfg.free_engine.as_str() {
+                    "google" => "谷歌免费",
+                    "bing" => "必应直连",
+                    _ => "必应直连（自动）",
+                }
+                .to_string(),
+            ),
+            "online" => (
+                cfg.online_concurrency.clamp(1, 10),
+                LLM_MAX_BATCH_CHARS,
+                format!("在线 API ({})", cfg.online_model),
+            ),
+            _ => (1usize, LOCAL_MAX_BATCH_CHARS, format!("本地模型 ({})", cfg.local_model)),
+        };
+
+        let batches = collect_disjoint_batches(&project, usize::MAX, cfg.batch_size, max_chars);
+        let tm_total = tm_count(&db, &cfg.target_lang).unwrap_or(0);
+
+        if batches.is_empty() {
+            if tm_hits > 0 {
+                project.updated_at = now();
+                save_project(&root, &project)?;
+            }
+            let mut state = self
+                .inner
+                .lock()
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            state.running = false;
+            state.game_id = Some(game_id);
+            state.done = true;
+            state.cancelled = false;
+            state.error = None;
+            state.total = total;
+            state.translated = initial_translated;
+            state.pending = initial_pending;
+            state.session_translated = tm_hits;
+            state.tm_hits = tm_hits;
+            state.active_engine = if tm_hits > 0 {
+                "翻译记忆库命中".to_string()
+            } else {
+                initial_engine_label
+            };
+            state.started_at = None;
+            state.finished_elapsed_ms = 0;
+            return Ok(state.to_snapshot(tm_total));
+        }
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        let snap = {
+            let mut state = self
+                .inner
+                .lock()
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            state.running = true;
+            state.game_id = Some(game_id);
+            state.done = false;
+            state.cancelled = false;
+            state.error = None;
+            state.total = total;
+            state.translated = initial_translated;
+            state.pending = initial_pending;
+            state.session_translated = tm_hits;
+            state.tm_hits = tm_hits;
+            state.active_engine = initial_engine_label;
+            state.started_at = Some(started);
+            state.finished_elapsed_ms = 0;
+            state.cancel_flag = cancel_flag.clone();
+            state.to_snapshot(tm_total)
+        };
+
+        let inner = self.inner.clone();
+        std::thread::spawn(move || {
+            run_background_job(
+                inner,
+                db,
+                root,
+                cfg,
+                project,
+                batches,
+                worker_count,
+                tm_hits,
+                cancel_flag,
+                started,
+            );
+        });
+
+        Ok(snap)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_background_job(
+    inner: Arc<Mutex<RunnerState>>,
+    db: Arc<Db>,
+    root: PathBuf,
+    cfg: TranslationConfig,
+    project: TranslationProject,
+    batches: Vec<Vec<String>>,
+    worker_count: usize,
+    tm_hits: usize,
+    cancel_flag: Arc<AtomicBool>,
+    started: Instant,
+) {
+    let proxy_client = match client_for(&db, &cfg) {
+        Ok(c) => c,
+        Err(err) => {
+            if let Ok(mut s) = inner.lock() {
+                s.running = false;
+                s.done = true;
+                s.error = Some(err.to_string());
+                s.finished_elapsed_ms = started.elapsed().as_millis() as u64;
+            }
+            return;
+        }
+    };
+    let direct_client = build_direct_client(45).unwrap_or_else(|_| proxy_client.clone());
+
+    let queue = Arc::new(Mutex::new(VecDeque::from(batches)));
+    let project_arc = Arc::new(Mutex::new(project));
+    let pending_tm: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let health = Arc::new(Mutex::new(ChannelHealth::default()));
+    let flush_lock = Arc::new(Mutex::new(Instant::now()));
+    let dirty_entries = Arc::new(AtomicUsize::new(tm_hits));
+    let consecutive_errors = Arc::new(AtomicUsize::new(0));
+    let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let max_consecutive_errors = (worker_count * 2).max(4);
+
+    let effective_workers = worker_count.max(1);
+    std::thread::scope(|scope| {
+        for _ in 0..effective_workers {
+            let queue = queue.clone();
+            let project_arc = project_arc.clone();
+            let pending_tm = pending_tm.clone();
+            let health = health.clone();
+            let flush_lock = flush_lock.clone();
+            let dirty_entries = dirty_entries.clone();
+            let consecutive_errors = consecutive_errors.clone();
+            let last_error = last_error.clone();
+            let cancel_flag = cancel_flag.clone();
+            let inner = inner.clone();
+            let db = db.clone();
+            let root = root.clone();
+            let cfg = cfg.clone();
+            let direct_ref = &direct_client;
+            let proxy_ref = &proxy_client;
+
+            scope.spawn(move || loop {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let batch = {
+                    let Ok(mut q) = queue.lock() else {
+                        break;
+                    };
+                    q.pop_front()
+                };
+                let Some(batch) = batch else {
+                    break;
+                };
+
+                let translated_res: AppResult<(HashMap<String, String>, Option<&'static str>)> =
+                    if cfg.provider == "free" {
+                        request_free_translations_pooled(
+                            direct_ref,
+                            proxy_ref,
+                            &cfg,
+                            &batch,
+                            Some(&health),
+                        )
+                        .map(|(m, eng)| (m, Some(eng)))
+                    } else {
+                        request_translations_adaptive(proxy_ref, &cfg, &batch)
+                            .map(|m| (m, None))
+                    };
+
+                match translated_res {
+                    Ok((map, used_engine)) => {
+                        consecutive_errors.store(0, Ordering::Relaxed);
+                        let (applied, new_pairs, total, translated_count) = {
+                            let Ok(mut proj) = project_arc.lock() else {
+                                break;
+                            };
+                            let applied = apply_batch_translations(&mut proj, &batch, &map);
+                            let mut pairs = Vec::new();
+                            if cfg.use_tm && applied > 0 {
+                                for (idx, src) in batch.iter().enumerate() {
+                                    if let Some(dst) = map.get(&idx.to_string()) {
+                                        if !dst.trim().is_empty() {
+                                            pairs.push((src.clone(), dst.clone()));
+                                        }
+                                    }
+                                }
+                            }
+                            let total = proj.entries.len();
+                            let translated_count = proj
+                                .entries
+                                .iter()
+                                .filter(|e| !e.target.trim().is_empty())
+                                .count();
+                            (applied, pairs, total, translated_count)
+                        };
+
+                        if !new_pairs.is_empty() {
+                            if let Ok(mut buf) = pending_tm.lock() {
+                                buf.extend(new_pairs);
+                            }
+                        }
+
+                        if applied > 0 {
+                            let dirty = dirty_entries.fetch_add(applied, Ordering::Relaxed) + applied;
+                            if let Ok(mut s) = inner.lock() {
+                                s.total = total;
+                                s.translated = translated_count;
+                                s.pending = total.saturating_sub(translated_count);
+                                s.session_translated += applied;
+                                if let Some(eng) = used_engine {
+                                    s.active_engine = eng.to_string();
+                                }
+                            }
+
+                            // Periodic checkpoint save (every 10s or 1500 entries) without thrashing HDD.
+                            if let Ok(mut last_flush) = flush_lock.try_lock() {
+                                if dirty >= CHECKPOINT_ENTRIES_THRESHOLD
+                                    || last_flush.elapsed() >= Duration::from_secs(CHECKPOINT_INTERVAL_SECS)
+                                {
+                                    let snapshot_proj = project_arc.lock().ok().map(|mut p| {
+                                        p.updated_at = now();
+                                        p.clone()
+                                    });
+                                    if let Some(proj_clone) = snapshot_proj {
+                                        let _ = save_project(&root, &proj_clone);
+                                    }
+                                    let drained_tm = pending_tm
+                                        .lock()
+                                        .ok()
+                                        .map(|mut b| std::mem::take(&mut *b))
+                                        .unwrap_or_default();
+                                    if cfg.use_tm && !drained_tm.is_empty() {
+                                        let _ = tm_store_pairs(&db, &cfg.target_lang, &drained_tm);
+                                    }
+                                    dirty_entries.store(0, Ordering::Relaxed);
+                                    *last_flush = Instant::now();
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let errs = consecutive_errors.fetch_add(1, Ordering::Relaxed) + 1;
+                        if let Ok(mut le) = last_error.lock() {
+                            *le = Some(err.to_string());
+                        }
+                        if errs >= max_consecutive_errors {
+                            cancel_flag.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                }
+            });
+        }
+    });
+
+    // Final atomic disk save & TM commit (always preserves every completed translation).
+    let final_stats = if let Ok(mut proj) = project_arc.lock() {
+        let should_save = dirty_entries.load(Ordering::Relaxed) > 0;
+        if should_save {
+            proj.updated_at = now();
+            if let Err(err) = save_project(&root, &proj) {
+                if let Ok(mut le) = last_error.lock() {
+                    *le = Some(err.to_string());
+                }
+            }
+        }
+        let total = proj.entries.len();
+        let translated = proj
+            .entries
+            .iter()
+            .filter(|e| !e.target.trim().is_empty())
+            .count();
+        Some((total, translated))
+    } else {
+        None
+    };
+
+    if cfg.use_tm {
+        let remaining_tm = pending_tm
+            .lock()
+            .ok()
+            .map(|mut b| std::mem::take(&mut *b))
+            .unwrap_or_default();
+        if !remaining_tm.is_empty() {
+            let _ = tm_store_pairs(&db, &cfg.target_lang, &remaining_tm);
+        }
+    }
+
+    let was_cancelled = cancel_flag.load(Ordering::Relaxed);
+    let err_msg = last_error.lock().ok().and_then(|g| g.clone());
+    if let Ok(mut s) = inner.lock() {
+        if let Some((total, translated)) = final_stats {
+            s.total = total;
+            s.translated = translated;
+            s.pending = total.saturating_sub(translated);
+        }
+        s.running = false;
+        s.done = true;
+        s.cancelled = was_cancelled && err_msg.is_none();
+        // Only surface fatal error if job stopped with pending entries still remaining due to errors.
+        if s.pending > 0 && err_msg.is_some() {
+            s.error = err_msg;
+        }
+        s.finished_elapsed_ms = started.elapsed().as_millis() as u64;
+    }
+}
+
 pub fn test_config(db: &Db, mut cfg: TranslationConfig) -> AppResult<String> {
     cfg.normalize();
     validate_config(&cfg)?;
@@ -2473,5 +3234,61 @@ mod tests {
             parse_model_list_response(r#"{"data":[{"id":"model-b"},{"id":"model-a"}]}"#),
             vec!["model-a", "model-b"]
         );
+    }
+
+    #[test]
+    fn filters_junk_identifiers_while_keeping_kanji_and_dialogue() {
+        assert!(!is_translatable_text(""));
+        assert!(!is_translatable_text("   "));
+        assert!(!is_translatable_text("100"));
+        assert!(!is_translatable_text("--- 01/02 ---"));
+        assert!(!is_translatable_text(r"\C[2]\N[1]\."));
+        assert!(!is_translatable_text("se_click_01"));
+        assert!(!is_translatable_text("bgm_town.ogg"));
+        assert!(!is_translatable_text("https://example.com/game"));
+
+        assert!(is_translatable_text("装備"));
+        assert!(is_translatable_text("こんにちは！"));
+        assert!(is_translatable_text("HP"));
+        assert!(is_translatable_text("Hello world!"));
+        assert!(is_translatable_text(r"\C[2]勇者は剣を装備した！"));
+    }
+
+    #[test]
+    fn stores_and_reuses_cross_game_translation_memory() {
+        let root = temp_root("tm");
+        let db = Db::open(&root.join("test.db")).unwrap();
+        let written = tm_store_pairs(
+            &db,
+            "zh-CN",
+            &[
+                ("攻撃".to_string(), "攻击".to_string()),
+                ("防御".to_string(), "防御".to_string()),
+                ("Same".to_string(), "Same".to_string()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(written, 2);
+        assert_eq!(tm_count(&db, "zh-CN").unwrap(), 2);
+
+        let mut project = TranslationProject {
+            version: PROJECT_VERSION,
+            engine: "mz".into(),
+            target_lang: "zh-CN".into(),
+            data_dir: "data".into(),
+            created_at: "t".into(),
+            updated_at: "t".into(),
+            applied_at: None,
+            entries: vec![
+                TranslationEntry { file: "a".into(), pointer: "/0".into(), source: "攻撃".into(), target: String::new(), kind: "field".into() },
+                TranslationEntry { file: "a".into(), pointer: "/1".into(), source: "未译".into(), target: String::new(), kind: "field".into() },
+            ],
+        };
+        let hits = tm_lookup_project(&db, &mut project).unwrap();
+        assert_eq!(hits, 1);
+        assert_eq!(project.entries[0].target, "攻击");
+        assert_eq!(project.entries[1].target, "");
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
     }
 }

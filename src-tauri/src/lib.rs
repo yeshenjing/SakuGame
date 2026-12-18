@@ -215,6 +215,9 @@ pub fn run() {
             commands::translation_export_mtool,
             commands::translation_test,
             commands::translation_list_local_models,
+            commands::translation_start_job,
+            commands::translation_job_status,
+            commands::translation_stop_job,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
@@ -223,6 +226,7 @@ pub fn run() {
         // v0.5.0：退出钩子 —— 游玩中会话的剩余增量必须在退出前 flush 落库
         if let tauri::RunEvent::Exit = event {
             if let Some(state) = app_handle.try_state::<state::AppState>() {
+                state.translation.request_stop();
                 state.play.flush_all_on_exit();
             }
             logger::info("app", "SakuGame 退出");

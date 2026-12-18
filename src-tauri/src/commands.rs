@@ -6168,6 +6168,29 @@ pub async fn translation_list_local_models(base_url: String) -> AppResult<Vec<St
         .map_err(|e| AppError::Internal(format!("读取本地模型列表失败：{e}")))?
 }
 
+#[tauri::command]
+pub fn translation_start_job(
+    state: State<'_, AppState>,
+    game_id: i64,
+) -> AppResult<translation::TranslationJobSnapshot> {
+    let root = resolve_translation_root(&state.db, game_id)?;
+    state.translation.start_job(state.db.clone(), game_id, root)
+}
+
+#[tauri::command]
+pub fn translation_job_status(
+    state: State<'_, AppState>,
+    game_id: Option<i64>,
+) -> AppResult<translation::TranslationJobSnapshot> {
+    state.translation.snapshot(&state.db, game_id)
+}
+
+#[tauri::command]
+pub fn translation_stop_job(state: State<'_, AppState>) -> AppResult<()> {
+    state.translation.request_stop();
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
