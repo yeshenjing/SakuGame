@@ -261,7 +261,7 @@ export function matchesScope(game: GameRow, scope: HomeScope): boolean {
 /**
  * 搜索匹配：每个关键词做不区分大小写的包含匹配，命中以下**任意字段**即算该词命中。
  *
- * 主字段：作品编号 / 标题 / 品牌名 / 品牌 ID / 所属系列名 / 原画 / 脚本 / 声优 / 音乐；
+ * 主字段：作品编号 / 标题 / 标签 / 品牌名 / 品牌 ID / 所属系列名 / 原画 / 脚本 / 声优 / 音乐；
  * 兜底字段：档案显示名 / 编号（未刮削元数据的档案也能搜到）。
  */
 export function matchesSearch(game: GameRow, keywords: string[]): boolean {
@@ -273,6 +273,8 @@ export function matchesSearch(game: GameRow, keywords: string[]): boolean {
   };
   push(game.meta_workno);
   push(game.meta_title);
+  push(game.meta_tags?.join(" "));
+  push(game.meta_tag_ids?.join(" "));
   push(game.meta_maker_name);
   push(game.meta_maker_id);
   push(game.meta_series_name);
