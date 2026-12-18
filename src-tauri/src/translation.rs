@@ -3263,7 +3263,7 @@ mod tests {
             "zh-CN",
             &[
                 ("攻撃".to_string(), "攻击".to_string()),
-                ("防御".to_string(), "防御".to_string()),
+                ("装備".to_string(), "装备".to_string()),
                 ("Same".to_string(), "Same".to_string()),
             ],
         )
