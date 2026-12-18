@@ -6161,6 +6161,13 @@ pub async fn translation_test(
         .map_err(|e| AppError::Internal(format!("翻译测试失败：{e}")))?
 }
 
+#[tauri::command]
+pub async fn translation_list_local_models(base_url: String) -> AppResult<Vec<String>> {
+    tauri::async_runtime::spawn_blocking(move || translation::list_local_models(&base_url))
+        .await
+        .map_err(|e| AppError::Internal(format!("读取本地模型列表失败：{e}")))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

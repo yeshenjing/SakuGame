@@ -940,6 +940,8 @@ export interface TranslationConfig {
   target_lang: string;
   source_lang: string;
   batch_size: number;
+  online_concurrency: number;
+  custom_prompt: string;
   local_base_url: string;
   local_model: string;
   local_api_key: string;

@@ -27,12 +27,68 @@ const importing = ref(false);
 const exporting = ref(false);
 const overwriteMtool = ref(true);
 const testing = ref(false);
+const loadingModels = ref(false);
+const localModels = ref<string[]>([]);
 const cancelRequested = ref(false);
 const errorMsg = ref("");
 const progressText = ref("");
 const testMsg = ref("");
 const testError = ref(false);
 let loadSeq = 0;
+
+const ONLINE_PRESETS: Record<string, { label: string; baseUrl: string; model: string }> = {
+  deepseek: {
+    label: "DeepSeek",
+    baseUrl: "https://api.deepseek.com/v1",
+    model: "deepseek-chat",
+  },
+  siliconflow: {
+    label: "硅基流动 SiliconFlow",
+    baseUrl: "https://api.siliconflow.cn/v1",
+    model: "Qwen/Qwen2.5-7B-Instruct",
+  },
+  openrouter: {
+    label: "OpenRouter",
+    baseUrl: "https://openrouter.ai/api/v1",
+    model: "deepseek/deepseek-chat",
+  },
+  openai: {
+    label: "OpenAI",
+    baseUrl: "https://api.openai.com/v1",
+    model: "gpt-4o-mini",
+  },
+};
+
+const isVisionLocalModel = computed(() => {
+  const m = (config.value?.local_model ?? "").toLowerCase();
+  return m.includes("vl") || m.includes("vision") || m.includes("llava");
+});
+
+function applyOnlinePreset(key: string) {
+  const preset = ONLINE_PRESETS[key];
+  if (!preset || !config.value) return;
+  config.value.online_base_url = preset.baseUrl;
+  config.value.online_model = preset.model;
+  emit("toast", `已填入 ${preset.label} 预设，请填写 API Key 后保存或测试`);
+}
+
+async function refreshLocalModels() {
+  if (!config.value || loadingModels.value) return;
+  loadingModels.value = true;
+  try {
+    const list = await api.translationListLocalModels(config.value.local_base_url);
+    localModels.value = list;
+    if (list.length === 0) {
+      emit("toast", "已连上本地服务，但未发现已安装的模型", true);
+    } else {
+      emit("toast", `已检测到 ${list.length} 个本地模型`);
+    }
+  } catch (e) {
+    emit("toast", errorText(e), true);
+  } finally {
+    loadingModels.value = false;
+  }
+}
 
 const busy = computed(
   () =>
@@ -104,6 +160,8 @@ async function saveConfig(showToast = true): Promise<TranslationConfig | null> {
   if (!config.value) return null;
   const batch = Number(config.value.batch_size);
   config.value.batch_size = Number.isFinite(batch) ? Math.max(1, Math.min(100, Math.round(batch))) : 20;
+  const conc = Number(config.value.online_concurrency);
+  config.value.online_concurrency = Number.isFinite(conc) ? Math.max(1, Math.min(10, Math.round(conc))) : 4;
   try {
     const saved = await api.translationSetConfig(config.value);
     config.value = saved;
@@ -151,11 +209,17 @@ async function translateAll() {
   cancelRequested.value = false;
   errorMsg.value = "";
   progressText.value = "准备翻译…";
+  const startedAt = Date.now();
+  let sessionTranslated = 0;
   try {
     while (!cancelRequested.value) {
       const res = await api.translationTranslateBatch(props.gameId);
       status.value = res.status;
-      progressText.value = `已翻译 ${res.status.translated} / ${res.status.total}`;
+      sessionTranslated += res.translated;
+      const pct = res.status.total > 0 ? Math.floor((res.status.translated / res.status.total) * 100) : 0;
+      const elapsedSec = Math.max(1, (Date.now() - startedAt) / 1000);
+      const speed = (sessionTranslated / elapsedSec).toFixed(1);
+      progressText.value = `已翻译 ${res.status.translated} / ${res.status.total}（${pct}%，约 ${speed} 条/秒）`;
       emit("changed");
       if (res.remaining <= 0 || res.batch <= 0 || res.translated <= 0) break;
     }
@@ -419,15 +483,55 @@ function close() {
             </div>
             <div class="tr-row">
               <label>模型</label>
-              <input v-model="config.local_model" placeholder="qwen2.5vl:7b" />
+              <div class="tr-inline">
+                <input
+                  v-model="config.local_model"
+                  list="saku-local-models"
+                  placeholder="sakura-7b / qwen2.5:7b"
+                />
+                <datalist id="saku-local-models">
+                  <option v-for="m in localModels" :key="m" :value="m" />
+                </datalist>
+                <button type="button" class="sm" :disabled="loadingModels || busy" @click="refreshLocalModels">
+                  {{ loadingModels ? "检测中…" : "检测模型" }}
+                </button>
+              </div>
+            </div>
+            <div v-if="isVisionLocalModel" class="tr-warn">
+              检测到当前填写的是视觉多模态模型（VL），翻译纯文本速度较慢且易复读报错；建议改用纯文本或日语翻译微调模型（如 Sakura-7B / qwen2.5:7b），每批建议 10–15 条。
             </div>
             <div class="tr-row">
               <label>API Key</label>
               <input v-model="config.local_api_key" type="password" placeholder="本地可留空" />
             </div>
-            <p class="tr-hint">本地默认校验 Ollama 的 /chat/completions 接口，先启动 Ollama 并准备文本模型。</p>
+            <div class="tr-row">
+              <label>术语/要求</label>
+              <textarea
+                v-model="config.custom_prompt"
+                rows="2"
+                placeholder="可选：如「アリス=爱丽丝；保持轻小说/RPG口语风格」"
+              />
+            </div>
+            <p class="tr-hint">
+              支持 Ollama / LM Studio / llama.cpp 等 OpenAI 兼容本地服务，内置字符限批（1200 字）、HTTP 500 自动拆批与漏译补译。
+            </p>
           </template>
           <template v-else-if="config.provider === 'online'">
+            <div class="tr-row">
+              <label>快捷预设</label>
+              <div class="tr-presets">
+                <button
+                  v-for="(preset, key) in ONLINE_PRESETS"
+                  :key="key"
+                  type="button"
+                  class="sm"
+                  :disabled="busy"
+                  @click="applyOnlinePreset(String(key))"
+                >
+                  {{ preset.label }}
+                </button>
+              </div>
+            </div>
             <div class="tr-row">
               <label>接口地址</label>
               <input v-model="config.online_base_url" placeholder="https://api.deepseek.com/v1" />
@@ -440,6 +544,21 @@ function close() {
               <label>API Key</label>
               <input v-model="config.online_api_key" type="password" placeholder="在线接口需要填写" />
             </div>
+            <div class="tr-row">
+              <label>并发数</label>
+              <input v-model.number="config.online_concurrency" type="number" min="1" max="10" />
+            </div>
+            <div class="tr-row">
+              <label>术语/要求</label>
+              <textarea
+                v-model="config.custom_prompt"
+                rows="2"
+                placeholder="可选：如「アリス=爱丽丝；保持自然口语」"
+              />
+            </div>
+            <p class="tr-hint">
+              支持多批次并发（建议 3–6 并发）批量落盘，内置 429/5xx 退避重试、异常拆批与漏 key 补译。
+            </p>
           </template>
           <p v-else class="tr-hint">
             免 API Key 免费翻译，内置 RPG Maker 控制符（\N[1]、\C[2]、%1 等）自动保护与多轮批量落盘。
@@ -597,7 +716,8 @@ function close() {
   color: var(--text-faint);
 }
 .tr-row input,
-.tr-row select {
+.tr-row select,
+.tr-row textarea {
   width: 100%;
   min-width: 0;
   background: var(--bg);
@@ -606,6 +726,25 @@ function close() {
   padding: 6px 8px;
   color: var(--text);
   font-size: 12px;
+}
+
+.tr-row textarea {
+  resize: vertical;
+  font-family: inherit;
+}
+
+.tr-inline,
+.tr-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  min-width: 0;
+}
+
+.tr-inline input {
+  flex: 1;
+  min-width: 140px;
 }
 .tr-config-buttons {
   display: flex;

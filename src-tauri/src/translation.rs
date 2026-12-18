@@ -22,9 +22,11 @@ use crate::metadata;
 const CONFIG_KEY: &str = "translation_config";
 const PROJECT_VERSION: u32 = 1;
 const DEFAULT_BATCH_SIZE: usize = 20;
+const DEFAULT_ONLINE_CONCURRENCY: usize = 4;
 const CLIENT_TIMEOUT_SECS: u64 = 300;
 const FREE_MAX_BATCH_CHARS: usize = 3500;
 const LLM_MAX_BATCH_CHARS: usize = 2000;
+const LOCAL_MAX_BATCH_CHARS: usize = 1200;
 const FREE_ROUNDS_PER_CALL: usize = 4;
 const FREE_ROUND_BUDGET_SECS: u64 = 12;
 const GOOGLE_BATCH_SEP: &str = "XSAKUSEPX";
@@ -50,6 +52,8 @@ pub struct TranslationConfig {
     pub target_lang: String,
     pub source_lang: String,
     pub batch_size: usize,
+    pub online_concurrency: usize,
+    pub custom_prompt: String,
     pub local_base_url: String,
     pub local_model: String,
     pub local_api_key: String,
@@ -66,8 +70,10 @@ impl Default for TranslationConfig {
             target_lang: "zh-CN".to_string(),
             source_lang: "auto".to_string(),
             batch_size: DEFAULT_BATCH_SIZE,
+            online_concurrency: DEFAULT_ONLINE_CONCURRENCY,
+            custom_prompt: String::new(),
             local_base_url: "http://127.0.0.1:11434/v1".to_string(),
-            local_model: "qwen2.5vl:7b".to_string(),
+            local_model: "qwen2.5:7b".to_string(),
             local_api_key: String::new(),
             online_base_url: "https://api.deepseek.com/v1".to_string(),
             online_model: "deepseek-chat".to_string(),
@@ -109,9 +115,14 @@ impl TranslationConfig {
             self.batch_size = DEFAULT_BATCH_SIZE;
         }
         self.batch_size = self.batch_size.clamp(1, 100);
+        if self.online_concurrency == 0 {
+            self.online_concurrency = DEFAULT_ONLINE_CONCURRENCY;
+        }
+        self.online_concurrency = self.online_concurrency.clamp(1, 10);
+        self.custom_prompt = self.custom_prompt.trim().to_string();
         self.local_base_url = normalize_url(&self.local_base_url, "http://127.0.0.1:11434/v1");
         self.online_base_url = normalize_url(&self.online_base_url, "https://api.deepseek.com/v1");
-        self.local_model = normalize_text(&self.local_model, "qwen2.5vl:7b");
+        self.local_model = normalize_text(&self.local_model, "qwen2.5:7b");
         self.online_model = normalize_text(&self.online_model, "deepseek-chat");
         self.local_api_key = self.local_api_key.trim().to_string();
         self.online_api_key = self.online_api_key.trim().to_string();
@@ -1644,6 +1655,8 @@ fn request_translations(
     cfg: &TranslationConfig,
     texts: &[String],
 ) -> AppResult<HashMap<String, String>> {
+    const MAX_ATTEMPTS: usize = 4;
+
     let (base, model, api_key) = cfg.active();
     let source_label = if cfg.source_lang.eq_ignore_ascii_case("auto") {
         "the detected source language".to_string()
@@ -1651,9 +1664,13 @@ fn request_translations(
         language_label(&cfg.source_lang)
     };
     let target_label = language_label(&cfg.target_lang);
-    let system = format!(
-        "You are a professional game localization translator. Translate the values of the JSON object from {source_label} to {target_label}. Return ONLY a valid JSON object with exactly the same keys and string values. Preserve placeholders such as %1, \\N[1], \\C[2], line breaks, and markup exactly. Do not add explanations or markdown."
+    let mut system = format!(
+        "You are a professional RPG and visual novel localization translator. Translate every string value in the JSON object from {source_label} into natural, idiomatic {target_label}. Return ONLY a valid JSON object with the exact same keys and translated string values. Preserve all RPG Maker control codes and placeholders (such as \\N[1], \\C[2], \\V[1], \\I[1], \\., \\|, %1, line breaks, and markup) verbatim. Do not add explanations, notes, or markdown."
     );
+    if !cfg.custom_prompt.trim().is_empty() {
+        system.push_str("\nAdditional instructions / glossary:\n");
+        system.push_str(cfg.custom_prompt.trim());
+    }
     let mut payload = BTreeMap::new();
     for (index, text) in texts.iter().enumerate() {
         payload.insert(index.to_string(), text.clone());
@@ -1670,54 +1687,92 @@ fn request_translations(
         "stream": false
     });
     if cfg.provider == "local" {
-        // Ollama supports JSON-mode output and request-level keep_alive. Keep
-        // these Ollama-specific fields out of generic OpenAI-compatible servers.
         let is_ollama = base.contains("11434") || base.to_ascii_lowercase().contains("ollama");
         if is_ollama {
             if let Some(object) = body.as_object_mut() {
                 object.insert("response_format".into(), json!({"type": "json_object"}));
                 object.insert("keep_alive".into(), json!("5m"));
+                object.insert("options".into(), json!({"repeat_penalty": 1.15}));
+            }
+        }
+    } else if cfg.provider == "online" {
+        // Request JSON object output on OpenAI-compatible APIs that support it.
+        let lower_base = base.to_ascii_lowercase();
+        let supports_json_mode = lower_base.contains("deepseek.com")
+            || lower_base.contains("openai.com")
+            || lower_base.contains("siliconflow");
+        if supports_json_mode {
+            if let Some(object) = body.as_object_mut() {
+                object.insert("response_format".into(), json!({"type": "json_object"}));
             }
         }
     }
     let url = chat_url(base);
-    let mut request = client.post(&url).json(&body);
-    if !api_key.trim().is_empty() {
-        request = request.bearer_auth(api_key.trim());
-    }
-    let response = request
-        .send()
-        .map_err(|e| AppError::Network(format!("翻译请求失败: {e}")))?;
-    let status = response.status();
-    let text = response
-        .text()
-        .map_err(|e| AppError::Network(format!("读取翻译响应失败: {e}")))?;
-    if !status.is_success() {
-        return Err(AppError::Network(format!(
-            "翻译接口 HTTP {}: {}",
-            status.as_u16(),
-            snippet(&text)
-        )));
-    }
-    let body: Value = serde_json::from_str(&text).map_err(|_| {
-        AppError::Network(format!("翻译接口返回的不是 JSON: {}", snippet(&text)))
-    })?;
-    let content = body
-        .pointer("/choices/0/message/content")
-        .and_then(Value::as_str)
-        .or_else(|| body.pointer("/choices/0/text").and_then(Value::as_str))
-        .ok_or_else(|| {
-            AppError::Network(format!(
-                "翻译接口返回格式异常: {}",
+    let mut last_error = String::new();
+    for attempt in 0..MAX_ATTEMPTS {
+        let mut request = client.post(&url).json(&body);
+        if !api_key.trim().is_empty() {
+            request = request.bearer_auth(api_key.trim());
+        }
+        let response = match request.send() {
+            Ok(resp) => resp,
+            Err(error) => {
+                last_error = format!("翻译请求失败: {error}");
+                if attempt + 1 >= MAX_ATTEMPTS {
+                    return Err(AppError::Network(last_error));
+                }
+                std::thread::sleep(Duration::from_secs(1u64 << attempt.min(3)));
+                continue;
+            }
+        };
+        let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok());
+        let text = response
+            .text()
+            .map_err(|e| AppError::Network(format!("读取翻译响应失败: {e}")))?;
+        if !status.is_success() {
+            let code = status.as_u16();
+            // Retry rate limits and gateway errors with backoff before giving up or halving.
+            let transient = code == 429 || matches!(code, 502 | 503 | 504);
+            if transient && attempt + 1 < MAX_ATTEMPTS {
+                let backoff = 1u64 << attempt.min(3);
+                let seconds = retry_after.unwrap_or(backoff).clamp(1, 30);
+                std::thread::sleep(Duration::from_secs(seconds));
+                continue;
+            }
+            return Err(AppError::Network(format!(
+                "翻译接口 HTTP {}: {}",
+                code,
                 snippet(&text)
-            ))
+            )));
+        }
+        let parsed_body: Value = serde_json::from_str(&text).map_err(|_| {
+            AppError::Network(format!("翻译接口返回的不是 JSON: {}", snippet(&text)))
         })?;
-    parse_translation_map(content).ok_or_else(|| {
-        AppError::Network(format!(
-            "模型没有返回有效的 JSON 译文: {}",
-            snippet(content)
-        ))
-    })
+        let content = parsed_body
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .or_else(|| parsed_body.pointer("/choices/0/text").and_then(Value::as_str))
+            .ok_or_else(|| {
+                AppError::Network(format!(
+                    "翻译接口返回格式异常: {}",
+                    snippet(&text)
+                ))
+            })?;
+        return parse_translation_map(content).ok_or_else(|| {
+            AppError::Network(format!(
+                "模型没有返回有效的 JSON 译文: {}",
+                snippet(content)
+            ))
+        });
+    }
+    Err(AppError::Network(format!(
+        "{last_error}（已重试 {MAX_ATTEMPTS} 次）"
+    )))
 }
 
 fn is_splittable_llm_failure(error: &AppError) -> bool {
@@ -1731,15 +1786,43 @@ fn is_splittable_llm_failure(error: &AppError) -> bool {
     )
 }
 
-/// 参考 GalTransl 的 smartRetry / AiNiee 的拆分重试：本地模型或接口偶尔会返回
-/// 截断/损坏的 JSON，或因单批过长触发 HTTP 500 复读中断。失败时把同一批文本减半重试。
+/// 参考 GalTransl 的 smartRetry / AiNiee 的拆分重试 + 漏 key 补译：
+/// 1) JSON 损坏/HTTP 500/超时时二分拆批重试；
+/// 2) 若整批返回但漏掉少量 key，自动仅针对漏掉的条目补译一次。
 fn request_translations_adaptive(
     client: &Client,
     cfg: &TranslationConfig,
     texts: &[String],
 ) -> AppResult<HashMap<String, String>> {
     match request_translations(client, cfg, texts) {
-        Ok(response) => Ok(response),
+        Ok(mut response) => {
+            if texts.len() > 1 {
+                let missing: Vec<(usize, String)> = texts
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| {
+                        response
+                            .get(&idx.to_string())
+                            .map(|v| v.trim().is_empty())
+                            .unwrap_or(true)
+                    })
+                    .map(|(idx, s)| (idx, s.clone()))
+                    .collect();
+                if !missing.is_empty() && missing.len() < texts.len() {
+                    let retry_texts: Vec<String> = missing.iter().map(|(_, s)| s.clone()).collect();
+                    if let Ok(filled) = request_translations(client, cfg, &retry_texts) {
+                        for (pos, (orig_idx, _)) in missing.iter().enumerate() {
+                            if let Some(val) = filled.get(&pos.to_string()) {
+                                if !val.trim().is_empty() {
+                                    response.insert(orig_idx.to_string(), val.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(response)
+        }
         Err(error) if is_splittable_llm_failure(&error) && texts.len() > 1 => {
             let middle = texts.len() / 2;
             let mut response = request_translations_adaptive(client, cfg, &texts[..middle])?;
@@ -1761,9 +1844,26 @@ fn collect_next_batch(
     max_items: usize,
     max_chars: usize,
 ) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut batch = Vec::new();
-    let mut total_chars = 0usize;
+    collect_disjoint_batches(project, 1, max_items, max_chars)
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+}
+
+fn collect_disjoint_batches(
+    project: &TranslationProject,
+    max_batches: usize,
+    max_items: usize,
+    max_chars: usize,
+) -> Vec<Vec<String>> {
+    if max_batches == 0 || max_items == 0 {
+        return Vec::new();
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut batches: Vec<Vec<String>> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    let mut current_chars = 0usize;
+
     for entry in &project.entries {
         if !entry.target.trim().is_empty() {
             continue;
@@ -1772,16 +1872,53 @@ fn collect_next_batch(
             continue;
         }
         let len = entry.source.chars().count();
-        if !batch.is_empty() && (batch.len() >= max_items || total_chars + len > max_chars) {
-            break;
+        if !current.is_empty() && (current.len() >= max_items || current_chars + len > max_chars) {
+            batches.push(std::mem::take(&mut current));
+            current_chars = 0;
+            if batches.len() >= max_batches {
+                return batches;
+            }
         }
-        total_chars += len;
-        batch.push(entry.source.clone());
-        if batch.len() >= max_items {
-            break;
+        current_chars += len;
+        current.push(entry.source.clone());
+        if current.len() >= max_items {
+            batches.push(std::mem::take(&mut current));
+            current_chars = 0;
+            if batches.len() >= max_batches {
+                return batches;
+            }
         }
     }
-    batch
+    if !current.is_empty() && batches.len() < max_batches {
+        batches.push(current);
+    }
+    batches
+}
+
+fn apply_batch_translations(
+    project: &mut TranslationProject,
+    batch: &[String],
+    response: &HashMap<String, String>,
+) -> usize {
+    let mut by_source = HashMap::new();
+    for (index, source) in batch.iter().enumerate() {
+        if let Some(translation) = response.get(&index.to_string()) {
+            if !translation.trim().is_empty() {
+                by_source.insert(source.clone(), translation.clone());
+            }
+        }
+    }
+    let mut translated = 0usize;
+    for entry in &mut project.entries {
+        if !entry.target.trim().is_empty() {
+            continue;
+        }
+        if let Some(translation) = by_source.get(&entry.source) {
+            entry.target = translation.clone();
+            translated += 1;
+        }
+    }
+    translated
 }
 
 pub fn translate_batch(db: &Db, root: &Path) -> AppResult<TranslationBatchResult> {
@@ -1791,10 +1928,89 @@ pub fn translate_batch(db: &Db, root: &Path) -> AppResult<TranslationBatchResult
         .ok_or_else(|| AppError::InvalidInput("暂不支持该游戏引擎的文本翻译（目前支持 RPG Maker MV/MZ）".into()))?;
     let mut project = load_project(root, &cfg.target_lang)?;
 
+    let client = client_for(db, &cfg)?;
+
+    if cfg.provider == "online" {
+        let worker_count = cfg.online_concurrency.clamp(1, 10);
+        let batches = collect_disjoint_batches(&project, worker_count, cfg.batch_size, LLM_MAX_BATCH_CHARS);
+        if batches.is_empty() {
+            let status = make_status(root, &cfg.target_lang, Some(&engine), Some(&project))?;
+            return Ok(TranslationBatchResult {
+                batch: 0,
+                translated: 0,
+                remaining: status.pending,
+                total: status.total,
+                status,
+            });
+        }
+
+        let results: Vec<(Vec<String>, AppResult<HashMap<String, String>>)> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(batches.len());
+            for batch in batches {
+                let client_ref = &client;
+                let cfg_ref = &cfg;
+                handles.push(scope.spawn(move || {
+                    let res = request_translations_adaptive(client_ref, cfg_ref, &batch);
+                    (batch, res)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        (
+                            Vec::new(),
+                            Err(AppError::Internal("在线翻译并发线程异常终止".into())),
+                        )
+                    })
+                })
+                .collect()
+        });
+
+        let mut total_batch_items = 0usize;
+        let mut total_translated = 0usize;
+        let mut first_error: Option<AppError> = None;
+        for (batch, res) in results {
+            match res {
+                Ok(map) => {
+                    let applied = apply_batch_translations(&mut project, &batch, &map);
+                    if applied > 0 {
+                        total_batch_items += batch.len();
+                        total_translated += applied;
+                    }
+                }
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
+        }
+        if total_translated == 0 {
+            if let Some(err) = first_error {
+                return Err(err);
+            }
+            return Err(AppError::Network(
+                "翻译接口没有返回任何可用译文，请检查模型/接口设置".into(),
+            ));
+        }
+
+        project.updated_at = now();
+        save_project(root, &project)?;
+        let status = make_status(root, &cfg.target_lang, Some(&engine), Some(&project))?;
+        return Ok(TranslationBatchResult {
+            batch: total_batch_items,
+            translated: total_translated,
+            remaining: status.pending,
+            total: status.total,
+            status,
+        });
+    }
+
     let (max_rounds, max_chars) = if cfg.provider == "free" {
         (FREE_ROUNDS_PER_CALL, FREE_MAX_BATCH_CHARS)
     } else {
-        (1usize, LLM_MAX_BATCH_CHARS)
+        (1usize, LOCAL_MAX_BATCH_CHARS)
     };
 
     let first_batch = collect_next_batch(&project, cfg.batch_size, max_chars);
@@ -1809,7 +2025,6 @@ pub fn translate_batch(db: &Db, root: &Path) -> AppResult<TranslationBatchResult
         });
     }
 
-    let client = client_for(db, &cfg)?;
     let started = Instant::now();
     let mut total_batch_items = 0usize;
     let mut total_translated = 0usize;
@@ -1835,31 +2050,13 @@ pub fn translate_batch(db: &Db, root: &Path) -> AppResult<TranslationBatchResult
             Ok(map) => map,
             Err(err) => {
                 if total_translated > 0 {
-                    // Save already-translated rounds from this call instead of losing work.
                     break;
                 }
                 return Err(err);
             }
         };
 
-        let mut by_source = HashMap::new();
-        for (index, source) in batch.iter().enumerate() {
-            if let Some(translation) = response.get(&index.to_string()) {
-                if !translation.trim().is_empty() {
-                    by_source.insert(source.clone(), translation.clone());
-                }
-            }
-        }
-        let mut round_translated = 0usize;
-        for entry in &mut project.entries {
-            if !entry.target.trim().is_empty() {
-                continue;
-            }
-            if let Some(translation) = by_source.get(&entry.source) {
-                entry.target = translation.clone();
-                round_translated += 1;
-            }
-        }
+        let round_translated = apply_batch_translations(&mut project, &batch, &response);
         if round_translated == 0 {
             if total_translated > 0 {
                 break;
@@ -1886,6 +2083,88 @@ pub fn translate_batch(db: &Db, root: &Path) -> AppResult<TranslationBatchResult
         total: status.total,
         status,
     })
+}
+
+fn derive_ollama_tags_url(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let without_chat = trimmed.strip_suffix("/chat/completions").unwrap_or(trimmed);
+    let stripped = without_chat
+        .strip_suffix("/v1")
+        .unwrap_or(without_chat)
+        .trim_end_matches('/');
+    format!("{stripped}/api/tags")
+}
+
+fn parse_model_list_response(raw: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    if let Some(models) = value.get("models").and_then(Value::as_array) {
+        for item in models {
+            if let Some(name) = item.get("name").and_then(Value::as_str) {
+                if !name.trim().is_empty() {
+                    names.push(name.trim().to_string());
+                }
+            }
+        }
+    }
+    if names.is_empty() {
+        if let Some(data) = value.get("data").and_then(Value::as_array) {
+            for item in data {
+                if let Some(id) = item.get("id").and_then(Value::as_str) {
+                    if !id.trim().is_empty() {
+                        names.push(id.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+pub fn list_local_models(base_url: &str) -> AppResult<Vec<String>> {
+    let base = normalize_url(base_url, "http://127.0.0.1:11434/v1");
+    if !(base.starts_with("http://") || base.starts_with("https://")) {
+        return Err(AppError::InvalidInput("本地接口地址必须以 http:// 或 https:// 开头".into()));
+    }
+    let client = Client::builder()
+        .user_agent("SakuGame/0.9.0")
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(8))
+        .build()
+        .map_err(|e| AppError::Network(format!("创建本地探测客户端失败: {e}")))?;
+
+    let tags_url = derive_ollama_tags_url(&base);
+    if let Ok(resp) = client.get(&tags_url).send() {
+        if resp.status().is_success() {
+            if let Ok(text) = resp.text() {
+                let models = parse_model_list_response(&text);
+                if !models.is_empty() {
+                    return Ok(models);
+                }
+            }
+        }
+    }
+
+    let models_url = format!("{}/models", base.strip_suffix("/chat/completions").unwrap_or(&base).trim_end_matches('/'));
+    let resp = client
+        .get(&models_url)
+        .send()
+        .map_err(|e| AppError::Network(format!("连接本地模型服务失败（请确认 Ollama/LM Studio 已启动）: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(AppError::Network(format!(
+            "读取本地模型列表失败: HTTP {}",
+            resp.status().as_u16()
+        )));
+    }
+    let text = resp
+        .text()
+        .map_err(|e| AppError::Network(format!("读取本地模型列表响应失败: {e}")))?;
+    Ok(parse_model_list_response(&text))
 }
 
 pub fn test_config(db: &Db, mut cfg: TranslationConfig) -> AppResult<String> {
@@ -2152,11 +2431,47 @@ mod tests {
         let mut cfg = TranslationConfig {
             provider: "bing".into(),
             free_engine: String::new(),
+            online_concurrency: 0,
             ..Default::default()
         };
         cfg.normalize();
         assert_eq!(cfg.provider, "free");
         assert_eq!(cfg.free_engine, "auto");
+        assert_eq!(cfg.online_concurrency, DEFAULT_ONLINE_CONCURRENCY);
         validate_config(&cfg).unwrap();
+    }
+
+    #[test]
+    fn collects_disjoint_batches_and_parses_local_models() {
+        let project = TranslationProject {
+            version: PROJECT_VERSION,
+            engine: "mv".into(),
+            target_lang: "zh-CN".into(),
+            data_dir: "www/data".into(),
+            created_at: "t".into(),
+            updated_at: "t".into(),
+            applied_at: None,
+            entries: vec![
+                TranslationEntry { file: "a".into(), pointer: "/0".into(), source: "12345".into(), target: String::new(), kind: "d".into() },
+                TranslationEntry { file: "a".into(), pointer: "/1".into(), source: "67890".into(), target: String::new(), kind: "d".into() },
+                TranslationEntry { file: "a".into(), pointer: "/2".into(), source: "abcde".into(), target: String::new(), kind: "d".into() },
+                TranslationEntry { file: "a".into(), pointer: "/3".into(), source: "fghij".into(), target: String::new(), kind: "d".into() },
+            ],
+        };
+        let batches = collect_disjoint_batches(&project, 3, 2, 10);
+        assert_eq!(batches, vec![vec!["12345", "67890"], vec!["abcde", "fghij"]]);
+
+        assert_eq!(
+            derive_ollama_tags_url("http://127.0.0.1:11434/v1"),
+            "http://127.0.0.1:11434/api/tags"
+        );
+        assert_eq!(
+            parse_model_list_response(r#"{"models":[{"name":"qwen2.5:7b"},{"name":"sakura-7b"}]}"#),
+            vec!["qwen2.5:7b", "sakura-7b"]
+        );
+        assert_eq!(
+            parse_model_list_response(r#"{"data":[{"id":"model-b"},{"id":"model-a"}]}"#),
+            vec!["model-a", "model-b"]
+        );
     }
 }

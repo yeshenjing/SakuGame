@@ -403,6 +403,8 @@ export const api = {
     invoke<TranslationImportResult>("translation_import_mtool", { gameId, path, overwrite }),
   translationExportMtool: (gameId: number, path: string) =>
     invoke<TranslationExportResult>("translation_export_mtool", { gameId, path }),
+  translationListLocalModels: (baseUrl: string) =>
+    invoke<string[]>("translation_list_local_models", { baseUrl }),
 };
 
 export function onScanProgress(cb: (p: ScanProgress) => void): Promise<UnlistenFn> {
