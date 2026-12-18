@@ -6,9 +6,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use regex::Regex;
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -21,6 +23,11 @@ const CONFIG_KEY: &str = "translation_config";
 const PROJECT_VERSION: u32 = 1;
 const DEFAULT_BATCH_SIZE: usize = 20;
 const CLIENT_TIMEOUT_SECS: u64 = 300;
+const FREE_MAX_BATCH_CHARS: usize = 3500;
+const LLM_MAX_BATCH_CHARS: usize = 2000;
+const FREE_ROUNDS_PER_CALL: usize = 4;
+const FREE_ROUND_BUDGET_SECS: u64 = 12;
+const GOOGLE_BATCH_SEP: &str = "XSAKUSEPX";
 
 const DATABASE_FILES: &[&str] = &[
     "Actors.json",
@@ -39,6 +46,7 @@ const DATABASE_FILES: &[&str] = &[
 #[serde(default)]
 pub struct TranslationConfig {
     pub provider: String,
+    pub free_engine: String,
     pub target_lang: String,
     pub source_lang: String,
     pub batch_size: usize,
@@ -53,7 +61,8 @@ pub struct TranslationConfig {
 impl Default for TranslationConfig {
     fn default() -> Self {
         Self {
-            provider: "local".to_string(),
+            provider: "free".to_string(),
+            free_engine: "auto".to_string(),
             target_lang: "zh-CN".to_string(),
             source_lang: "auto".to_string(),
             batch_size: DEFAULT_BATCH_SIZE,
@@ -69,10 +78,24 @@ impl Default for TranslationConfig {
 
 impl TranslationConfig {
     pub fn normalize(&mut self) {
-        self.provider = match self.provider.trim().to_ascii_lowercase().as_str() {
+        let raw_provider = self.provider.trim().to_ascii_lowercase();
+        let raw_free = self.free_engine.trim().to_ascii_lowercase();
+        self.provider = match raw_provider.as_str() {
             "online" => "online".to_string(),
-            "bing" | "microsoft" => "bing".to_string(),
+            "free" | "bing" | "microsoft" | "google" => "free".to_string(),
             _ => "local".to_string(),
+        };
+        self.free_engine = match raw_free.as_str() {
+            "google" => "google".to_string(),
+            "bing" | "microsoft" => "bing".to_string(),
+            "auto" => "auto".to_string(),
+            _ => {
+                if raw_provider == "google" {
+                    "google".to_string()
+                } else {
+                    "auto".to_string()
+                }
+            }
         };
         self.target_lang = self.target_lang.trim().to_string();
         if self.target_lang.is_empty() {
@@ -193,6 +216,13 @@ pub struct TranslationImportResult {
     pub status: TranslationStatus,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct TranslationExportResult {
+    pub file: String,
+    pub exported: usize,
+    pub status: TranslationStatus,
+}
+
 #[derive(Debug, Clone)]
 struct EngineInfo {
     engine: &'static str,
@@ -217,14 +247,17 @@ fn validate_language(lang: &str) -> AppResult<()> {
 }
 
 fn validate_config(cfg: &TranslationConfig) -> AppResult<()> {
-    if !matches!(cfg.provider.as_str(), "local" | "online" | "bing") {
-        return Err(AppError::InvalidInput("翻译接口类型必须是 local、online 或 bing".into()));
+    if !matches!(cfg.provider.as_str(), "free" | "local" | "online") {
+        return Err(AppError::InvalidInput("翻译接口类型必须是 free、online 或 local".into()));
+    }
+    if !matches!(cfg.free_engine.as_str(), "auto" | "google" | "bing") {
+        return Err(AppError::InvalidInput("免费翻译通道必须是 auto、google 或 bing".into()));
     }
     validate_language(&cfg.target_lang)?;
     if cfg.batch_size == 0 || cfg.batch_size > 100 {
         return Err(AppError::InvalidInput("每批条数必须在 1 到 100 之间".into()));
     }
-    if cfg.provider != "bing" {
+    if cfg.provider != "free" {
         let (base, model, _) = cfg.active();
         if !(base.starts_with("http://") || base.starts_with("https://")) {
             return Err(AppError::InvalidInput("翻译接口地址必须以 http:// 或 https:// 开头".into()));
@@ -546,10 +579,7 @@ fn is_map_file(file_name: &str) -> bool {
 }
 
 fn is_data_file(file_name: &str) -> bool {
-    DATABASE_FILES.contains(&file_name)
-        || file_name == "System.json"
-        || file_name == "MapInfos.json"
-        || is_map_file(file_name)
+    DATABASE_FILES.contains(&file_name) || file_name == "System.json" || is_map_file(file_name)
 }
 
 fn add_command_param(
@@ -590,7 +620,9 @@ fn extract_commands(
         };
         let command_base = format!("{list_base}/{index}");
         match code {
-            101 => add_command_param(out, file, &command_base, parameters, 0, "speaker"),
+            // RPG Maker MV/MZ: parameters[0] is faceName (image filename) and must
+            // NEVER be translated. Only MZ has speakerName at parameters[4].
+            101 => add_command_param(out, file, &command_base, parameters, 4, "speaker"),
             401 | 405 => add_command_param(out, file, &command_base, parameters, 0, "dialogue"),
             102 => {
                 if let Some(choices) = parameters.get(0).and_then(Value::as_array) {
@@ -638,28 +670,9 @@ fn extract_file(out: &mut Vec<TranslationEntry>, file: &str, data: &Value) {
         }
         return;
     }
-    if file == "MapInfos.json" {
-        if let Some(items) = data.as_array() {
-            for (index, item) in items.iter().enumerate() {
-                if let Some(value) = item.get("name") {
-                    push_entry(
-                        out,
-                        file,
-                        format!("/{index}/name"),
-                        value,
-                        "map",
-                    );
-                }
-            }
-        }
-        return;
-    }
     if file == "CommonEvents.json" {
         if let Some(items) = data.as_array() {
             for (index, item) in items.iter().enumerate() {
-                if let Some(value) = item.get("name") {
-                    push_entry(out, file, format!("/{index}/name"), value, "name");
-                }
                 if let Some(list) = item.get("list") {
                     extract_commands(out, file, &format!("/{index}/list"), list);
                 }
@@ -670,9 +683,6 @@ fn extract_file(out: &mut Vec<TranslationEntry>, file: &str, data: &Value) {
     if file == "Troops.json" {
         if let Some(items) = data.as_array() {
             for (index, item) in items.iter().enumerate() {
-                if let Some(value) = item.get("name") {
-                    push_entry(out, file, format!("/{index}/name"), value, "name");
-                }
                 if let Some(pages) = item.get("pages").and_then(Value::as_array) {
                     for (page_index, page) in pages.iter().enumerate() {
                         if let Some(list) = page.get("list") {
@@ -722,11 +732,6 @@ fn extract_file(out: &mut Vec<TranslationEntry>, file: &str, data: &Value) {
         for field in fields {
             if let Some(value) = item.get(*field) {
                 push_entry(out, file, pointer(&base, field), value, "field");
-            }
-        }
-        if file == "CommonEvents.json" {
-            if let Some(list) = item.get("list") {
-                extract_commands(out, file, &format!("{base}/list"), list);
             }
         }
     }
@@ -961,22 +966,38 @@ fn apply_mtool_map(
 ) -> (usize, usize, usize) {
     let mut exact: HashMap<&str, &str> = HashMap::new();
     let mut normalized: HashMap<String, &str> = HashMap::new();
+    let mut trimmed_map: HashMap<String, &str> = HashMap::new();
     for (key, value) in map {
         if !mtool_is_usable(key, value) {
             continue;
         }
         exact.insert(key.as_str(), value.as_str());
-        normalized.insert(normalize_mtool_key(key), value.as_str());
+        let norm = normalize_mtool_key(key);
+        let trim = norm.trim().to_string();
+        normalized.insert(norm, value.as_str());
+        if !trim.is_empty() {
+            trimmed_map.entry(trim).or_insert(value.as_str());
+        }
     }
 
     let mut matched = 0usize;
     let mut updated = 0usize;
     let mut skipped = 0usize;
     for entry in &mut project.entries {
-        let target = exact
+        let norm_src = normalize_mtool_key(&entry.source);
+        let target: Option<String> = exact
             .get(entry.source.as_str())
-            .copied()
-            .or_else(|| normalized.get(&normalize_mtool_key(&entry.source)).copied());
+            .map(|v| (*v).to_string())
+            .or_else(|| normalized.get(&norm_src).map(|v| (*v).to_string()))
+            .or_else(|| {
+                let trim_src = norm_src.trim();
+                let found = trimmed_map.get(trim_src)?;
+                let leading_len = entry.source.len() - entry.source.trim_start().len();
+                let trailing_len = entry.source.len() - entry.source.trim_end().len();
+                let leading = &entry.source[..leading_len];
+                let trailing = &entry.source[entry.source.len() - trailing_len..];
+                Some(format!("{leading}{}{trailing}", found.trim()))
+            });
         let Some(target) = target else {
             continue;
         };
@@ -989,7 +1010,7 @@ fn apply_mtool_map(
             skipped += 1;
             continue;
         }
-        entry.target = target.to_string();
+        entry.target = target;
         updated += 1;
     }
     (matched, updated, skipped)
@@ -1053,8 +1074,41 @@ pub fn import_mtool(
     })
 }
 
+pub fn export_mtool(db: &Db, root: &Path, file: &Path) -> AppResult<TranslationExportResult> {
+    let cfg = load_config(db)?;
+    validate_language(&cfg.target_lang)?;
+    let engine = detect_engine(root);
+    let project = load_project(root, &cfg.target_lang)?;
+    let mut exported_map: BTreeMap<String, String> = BTreeMap::new();
+    for entry in &project.entries {
+        let target = entry.target.trim();
+        if !target.is_empty() {
+            exported_map
+                .entry(entry.source.clone())
+                .or_insert_with(|| entry.target.clone());
+        }
+    }
+    if exported_map.is_empty() {
+        return Err(AppError::InvalidInput("当前没有可导出的已翻译文本".into()));
+    }
+    if let Some(parent) = file.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&exported_map)
+        .map_err(|e| AppError::Internal(format!("序列化 MTool 翻译文件失败: {e}")))?;
+    write_atomic(file, &bytes)?;
+    let status = make_status(root, &cfg.target_lang, engine.as_ref(), Some(&project))?;
+    Ok(TranslationExportResult {
+        file: file.to_string_lossy().to_string(),
+        exported: exported_map.len(),
+        status,
+    })
+}
+
 fn client_for(db: &Db, cfg: &TranslationConfig) -> AppResult<Client> {
-    if cfg.provider == "online" || cfg.provider == "bing" {
+    if cfg.provider == "online" || cfg.provider == "free" {
         let network = metadata::get_network_config(db)?;
         metadata::build_client(&network, CLIENT_TIMEOUT_SECS)
     } else {
@@ -1170,6 +1224,282 @@ fn value_to_string(value: &Value) -> Option<String> {
         return Some(text.to_string());
     }
     None
+}
+
+fn control_code_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\\(?:[A-Za-z]+(?:\[\d+\]|<[^>]*>)|[\.\|\!\>\<\^\{\}\$G\\])|%\d+")
+            .expect("valid RPG Maker control code regex")
+    })
+}
+
+fn placeholder_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)xsaku\s*(\d+)\s*x").expect("valid placeholder regex"))
+}
+
+fn google_sep_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\r?\n?[ \t]*xsakusepx[ \t]*\r?\n?").expect("valid google sep regex"))
+}
+
+fn protect_control_codes(text: &str) -> (String, Vec<String>) {
+    let mut saved = Vec::new();
+    let replaced = control_code_regex().replace_all(text, |caps: &regex::Captures| {
+        let index = saved.len();
+        saved.push(caps[0].to_string());
+        format!("XSAKU{index}X")
+    });
+    (replaced.into_owned(), saved)
+}
+
+fn restore_control_codes(translated: &str, saved: &[String]) -> String {
+    if saved.is_empty() {
+        return translated.to_string();
+    }
+    placeholder_regex()
+        .replace_all(translated, |caps: &regex::Captures| {
+            caps.get(1)
+                .and_then(|m| m.as_str().parse::<usize>().ok())
+                .and_then(|idx| saved.get(idx))
+                .cloned()
+                .unwrap_or_else(|| caps[0].to_string())
+        })
+        .into_owned()
+}
+
+fn google_lang_code(code: &str, source: bool) -> String {
+    let lower = code.trim().to_ascii_lowercase();
+    if lower.is_empty() || (source && lower == "auto") {
+        return "auto".to_string();
+    }
+    match lower.as_str() {
+        "zh" | "zh-cn" | "zh-hans" | "zh-sg" => "zh-CN".to_string(),
+        "zh-tw" | "zh-hant" | "zh-hk" | "zh-mo" => "zh-TW".to_string(),
+        "ja" | "jp" => "ja".to_string(),
+        "ko" | "kr" => "ko".to_string(),
+        "en" => "en".to_string(),
+        _ => code.trim().to_string(),
+    }
+}
+
+fn parse_google_single_response(text: &str) -> AppResult<String> {
+    let value: Value = serde_json::from_str(text)
+        .map_err(|_| AppError::Network(format!("谷歌翻译接口返回的不是 JSON: {}", snippet(text))))?;
+    let sentences = value
+        .as_array()
+        .and_then(|root| root.first())
+        .and_then(Value::as_array)
+        .ok_or_else(|| AppError::Network(format!("谷歌翻译返回格式异常: {}", snippet(text))))?;
+    let mut combined = String::new();
+    for seg in sentences {
+        if let Some(piece) = seg.as_array().and_then(|a| a.first()).and_then(Value::as_str) {
+            combined.push_str(piece);
+        }
+    }
+    if combined.is_empty() {
+        return Err(AppError::Network(format!("谷歌翻译返回空译文: {}", snippet(text))));
+    }
+    Ok(combined)
+}
+
+fn request_google_raw(client: &Client, cfg: &TranslationConfig, text: &str) -> AppResult<String> {
+    const MAX_ATTEMPTS: usize = 4;
+    let sl = google_lang_code(&cfg.source_lang, true);
+    let tl = google_lang_code(&cfg.target_lang, false);
+    let url = format!(
+        "https://translate.googleapis.com/translate_a/single?client=gtx&sl={}&tl={}&dt=t",
+        urlencoding::encode(&sl),
+        urlencoding::encode(&tl)
+    );
+    let form_body = format!("q={}", urlencoding::encode(text));
+    let mut last_error = String::new();
+    for attempt in 0..MAX_ATTEMPTS {
+        let response = match client
+            .post(&url)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded; charset=utf-8",
+            )
+            .body(form_body.clone())
+            .send()
+        {
+            Ok(response) => response,
+            Err(error) => {
+                last_error = format!("谷歌翻译请求失败: {error}");
+                if attempt + 1 >= MAX_ATTEMPTS {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(1u64 << attempt.min(3)));
+                continue;
+            }
+        };
+        let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok());
+        let body = response
+            .text()
+            .map_err(|e| AppError::Network(format!("读取谷歌翻译响应失败: {e}")))?;
+        if !status.is_success() {
+            let retryable = status.as_u16() == 429 || status.is_server_error();
+            if retryable && attempt + 1 < MAX_ATTEMPTS {
+                let backoff = 1u64 << attempt.min(3);
+                let seconds = retry_after.unwrap_or(backoff).clamp(1, 20);
+                std::thread::sleep(Duration::from_secs(seconds));
+                continue;
+            }
+            return Err(AppError::Network(format!(
+                "谷歌翻译接口 HTTP {}: {}",
+                status.as_u16(),
+                snippet(&body)
+            )));
+        }
+        return parse_google_single_response(&body);
+    }
+    Err(AppError::Network(format!(
+        "{last_error}（已重试 {MAX_ATTEMPTS} 次）"
+    )))
+}
+
+fn split_google_batch(translated: &str, expected_len: usize) -> Option<Vec<String>> {
+    let parts: Vec<String> = google_sep_regex()
+        .split(translated)
+        .map(|s| s.to_string())
+        .collect();
+    if parts.len() == expected_len {
+        Some(parts)
+    } else {
+        None
+    }
+}
+
+fn request_google_translations_adaptive(
+    client: &Client,
+    cfg: &TranslationConfig,
+    texts: &[String],
+) -> AppResult<HashMap<String, String>> {
+    if texts.is_empty() {
+        return Ok(HashMap::new());
+    }
+    if texts.len() == 1 {
+        let translated = request_google_raw(client, cfg, &texts[0])?;
+        let mut out = HashMap::new();
+        out.insert("0".to_string(), translated);
+        return Ok(out);
+    }
+
+    let contains_sep = texts
+        .iter()
+        .any(|t| t.to_ascii_lowercase().contains("xsakusepx"));
+    if !contains_sep {
+        let joined = texts.join(&format!("\n{GOOGLE_BATCH_SEP}\n"));
+        match request_google_raw(client, cfg, &joined) {
+            Ok(combined) => {
+                if let Some(parts) = split_google_batch(&combined, texts.len()) {
+                    let mut out = HashMap::with_capacity(texts.len());
+                    for (idx, part) in parts.into_iter().enumerate() {
+                        out.insert(idx.to_string(), part);
+                    }
+                    return Ok(out);
+                }
+            }
+            Err(err) => {
+                // Only halve on request-size/parse issues; propagate hard network/rate-limit errors
+                // so auto-fallback can immediately switch to Bing instead of hammering Google.
+                let msg = err.to_string();
+                let should_split = msg.contains("HTTP 400") || msg.contains("HTTP 413") || msg.contains("HTTP 414");
+                if !should_split {
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    let middle = texts.len() / 2;
+    let mut left = request_google_translations_adaptive(client, cfg, &texts[..middle])?;
+    let right = request_google_translations_adaptive(client, cfg, &texts[middle..])?;
+    for (key, value) in right {
+        let index = key
+            .parse::<usize>()
+            .map_err(|_| AppError::Internal(format!("谷歌翻译响应索引无效: {key}")))?;
+        left.insert((index + middle).to_string(), value);
+    }
+    Ok(left)
+}
+
+fn request_bing_translations_adaptive(
+    client: &Client,
+    cfg: &TranslationConfig,
+    texts: &[String],
+) -> AppResult<HashMap<String, String>> {
+    match request_bing_translations(client, cfg, texts) {
+        Ok(res) => Ok(res),
+        Err(err) if texts.len() > 1 => {
+            let msg = err.to_string();
+            let should_split = msg.contains("HTTP 400")
+                || msg.contains("HTTP 413")
+                || msg.contains("返回条数不一致");
+            if !should_split {
+                return Err(err);
+            }
+            let middle = texts.len() / 2;
+            let mut left = request_bing_translations_adaptive(client, cfg, &texts[..middle])?;
+            let right = request_bing_translations_adaptive(client, cfg, &texts[middle..])?;
+            for (key, value) in right {
+                let index = key
+                    .parse::<usize>()
+                    .map_err(|_| AppError::Internal(format!("微软翻译响应索引无效: {key}")))?;
+                left.insert((index + middle).to_string(), value);
+            }
+            Ok(left)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn request_free_translations(
+    client: &Client,
+    cfg: &TranslationConfig,
+    texts: &[String],
+) -> AppResult<HashMap<String, String>> {
+    let mut protected_texts = Vec::with_capacity(texts.len());
+    let mut saved_codes = Vec::with_capacity(texts.len());
+    for text in texts {
+        let (protected, codes) = protect_control_codes(text);
+        protected_texts.push(protected);
+        saved_codes.push(codes);
+    }
+
+    let raw_map = match cfg.free_engine.as_str() {
+        "google" => request_google_translations_adaptive(client, cfg, &protected_texts)?,
+        "bing" => request_bing_translations_adaptive(client, cfg, &protected_texts)?,
+        _ => match request_google_translations_adaptive(client, cfg, &protected_texts) {
+            Ok(res) => res,
+            Err(google_err) => {
+                match request_bing_translations_adaptive(client, cfg, &protected_texts) {
+                    Ok(res) => res,
+                    Err(bing_err) => {
+                        return Err(AppError::Network(format!(
+                            "免费翻译双通道均失败（谷歌：{google_err}；必应：{bing_err}）"
+                        )));
+                    }
+                }
+            }
+        },
+    };
+
+    let mut restored = HashMap::with_capacity(raw_map.len());
+    for (idx, codes) in saved_codes.iter().enumerate() {
+        let key = idx.to_string();
+        if let Some(translated) = raw_map.get(&key) {
+            restored.insert(key, restore_control_codes(translated, codes));
+        }
+    }
+    Ok(restored)
 }
 
 fn microsoft_lang_code(code: &str, source: bool) -> String {
@@ -1390,12 +1720,19 @@ fn request_translations(
     })
 }
 
-fn is_json_parse_failure(error: &AppError) -> bool {
-    matches!(error, AppError::Network(message) if message.contains("模型没有返回有效的 JSON 译文"))
+fn is_splittable_llm_failure(error: &AppError) -> bool {
+    matches!(error, AppError::Network(message) if
+        message.contains("模型没有返回有效的 JSON 译文")
+        || message.contains("HTTP 500")
+        || message.contains("HTTP 502")
+        || message.contains("HTTP 503")
+        || message.contains("HTTP 504")
+        || message.contains("timed out")
+    )
 }
 
-/// 参考 GalTransl 的 smartRetry / AiNiee 的拆分重试：本地模型偶尔会返回
-/// 截断或损坏的 JSON。解析失败时把同一批文本减半重试，而不是让整批失败。
+/// 参考 GalTransl 的 smartRetry / AiNiee 的拆分重试：本地模型或接口偶尔会返回
+/// 截断/损坏的 JSON，或因单批过长触发 HTTP 500 复读中断。失败时把同一批文本减半重试。
 fn request_translations_adaptive(
     client: &Client,
     cfg: &TranslationConfig,
@@ -1403,7 +1740,7 @@ fn request_translations_adaptive(
 ) -> AppResult<HashMap<String, String>> {
     match request_translations(client, cfg, texts) {
         Ok(response) => Ok(response),
-        Err(error) if is_json_parse_failure(&error) && texts.len() > 1 => {
+        Err(error) if is_splittable_llm_failure(&error) && texts.len() > 1 => {
             let middle = texts.len() / 2;
             let mut response = request_translations_adaptive(client, cfg, &texts[..middle])?;
             let right = request_translations_adaptive(client, cfg, &texts[middle..])?;
@@ -1419,27 +1756,49 @@ fn request_translations_adaptive(
     }
 }
 
+fn collect_next_batch(
+    project: &TranslationProject,
+    max_items: usize,
+    max_chars: usize,
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut batch = Vec::new();
+    let mut total_chars = 0usize;
+    for entry in &project.entries {
+        if !entry.target.trim().is_empty() {
+            continue;
+        }
+        if !seen.insert(entry.source.as_str()) {
+            continue;
+        }
+        let len = entry.source.chars().count();
+        if !batch.is_empty() && (batch.len() >= max_items || total_chars + len > max_chars) {
+            break;
+        }
+        total_chars += len;
+        batch.push(entry.source.clone());
+        if batch.len() >= max_items {
+            break;
+        }
+    }
+    batch
+}
+
 pub fn translate_batch(db: &Db, root: &Path) -> AppResult<TranslationBatchResult> {
     let cfg = load_config(db)?;
     validate_config(&cfg)?;
     let engine = detect_engine(root)
         .ok_or_else(|| AppError::InvalidInput("暂不支持该游戏引擎的文本翻译（目前支持 RPG Maker MV/MZ）".into()))?;
     let mut project = load_project(root, &cfg.target_lang)?;
-    let mut seen = HashSet::new();
-    let batch: Vec<String> = project
-        .entries
-        .iter()
-        .filter(|entry| entry.target.trim().is_empty())
-        .filter_map(|entry| {
-            if seen.insert(entry.source.clone()) {
-                Some(entry.source.clone())
-            } else {
-                None
-            }
-        })
-        .take(cfg.batch_size)
-        .collect();
-    if batch.is_empty() {
+
+    let (max_rounds, max_chars) = if cfg.provider == "free" {
+        (FREE_ROUNDS_PER_CALL, FREE_MAX_BATCH_CHARS)
+    } else {
+        (1usize, LLM_MAX_BATCH_CHARS)
+    };
+
+    let first_batch = collect_next_batch(&project, cfg.batch_size, max_chars);
+    if first_batch.is_empty() {
         let status = make_status(root, &cfg.target_lang, Some(&engine), Some(&project))?;
         return Ok(TranslationBatchResult {
             batch: 0,
@@ -1451,40 +1810,78 @@ pub fn translate_batch(db: &Db, root: &Path) -> AppResult<TranslationBatchResult
     }
 
     let client = client_for(db, &cfg)?;
-    let response = if cfg.provider == "bing" {
-        request_bing_translations(&client, &cfg, &batch)?
-    } else {
-        request_translations_adaptive(&client, &cfg, &batch)?
-    };
-    let mut by_source = HashMap::new();
-    for (index, source) in batch.iter().enumerate() {
-        if let Some(translation) = response.get(&index.to_string()) {
-            if !translation.trim().is_empty() {
-                by_source.insert(source.clone(), translation.clone());
+    let started = Instant::now();
+    let mut total_batch_items = 0usize;
+    let mut total_translated = 0usize;
+    let mut pending_batch = Some(first_batch);
+
+    for round in 0..max_rounds {
+        if round > 0 && started.elapsed() >= Duration::from_secs(FREE_ROUND_BUDGET_SECS) {
+            break;
+        }
+        let batch = match pending_batch.take() {
+            Some(b) => b,
+            None => collect_next_batch(&project, cfg.batch_size, max_chars),
+        };
+        if batch.is_empty() {
+            break;
+        }
+        let response = if cfg.provider == "free" {
+            request_free_translations(&client, &cfg, &batch)
+        } else {
+            request_translations_adaptive(&client, &cfg, &batch)
+        };
+        let response = match response {
+            Ok(map) => map,
+            Err(err) => {
+                if total_translated > 0 {
+                    // Save already-translated rounds from this call instead of losing work.
+                    break;
+                }
+                return Err(err);
+            }
+        };
+
+        let mut by_source = HashMap::new();
+        for (index, source) in batch.iter().enumerate() {
+            if let Some(translation) = response.get(&index.to_string()) {
+                if !translation.trim().is_empty() {
+                    by_source.insert(source.clone(), translation.clone());
+                }
             }
         }
-    }
-    let mut translated = 0usize;
-    for entry in &mut project.entries {
-        if !entry.target.trim().is_empty() {
-            continue;
+        let mut round_translated = 0usize;
+        for entry in &mut project.entries {
+            if !entry.target.trim().is_empty() {
+                continue;
+            }
+            if let Some(translation) = by_source.get(&entry.source) {
+                entry.target = translation.clone();
+                round_translated += 1;
+            }
         }
-        if let Some(translation) = by_source.get(&entry.source) {
-            entry.target = translation.clone();
-            translated += 1;
+        if round_translated == 0 {
+            if total_translated > 0 {
+                break;
+            }
+            return Err(AppError::Network(
+                "翻译接口没有返回任何可用译文，请检查模型/接口设置".into(),
+            ));
+        }
+        total_batch_items += batch.len();
+        total_translated += round_translated;
+
+        if cfg.provider == "free" && round + 1 < max_rounds {
+            std::thread::sleep(Duration::from_millis(350));
         }
     }
-    if translated == 0 {
-        return Err(AppError::Network(
-            "翻译接口没有返回任何可用译文，请检查模型/接口设置".into(),
-        ));
-    }
+
     project.updated_at = now();
     save_project(root, &project)?;
     let status = make_status(root, &cfg.target_lang, Some(&engine), Some(&project))?;
     Ok(TranslationBatchResult {
-        batch: batch.len(),
-        translated,
+        batch: total_batch_items,
+        translated: total_translated,
         remaining: status.pending,
         total: status.total,
         status,
@@ -1495,9 +1892,9 @@ pub fn test_config(db: &Db, mut cfg: TranslationConfig) -> AppResult<String> {
     cfg.normalize();
     validate_config(&cfg)?;
     let client = client_for(db, &cfg)?;
-    let texts = vec!["Hello world!".to_string()];
-    let result = if cfg.provider == "bing" {
-        request_bing_translations(&client, &cfg, &texts)?
+    let texts = vec!["Hello, \\N[1]!".to_string()];
+    let result = if cfg.provider == "free" {
+        request_free_translations(&client, &cfg, &texts)?
     } else {
         request_translations(&client, &cfg, &texts)?
     };
@@ -1545,10 +1942,15 @@ mod tests {
         fs::write(
             data.join("Map001.json"),
             r#"{"displayName":"Map Display","events":[null,{"id":1,"pages":[{"list":[
-                {"code":101,"indent":0,"parameters":["Alice",0,0,2]},
+                {"code":101,"indent":0,"parameters":["Actor1_Face",0,0,2,"SpeakerAlice"]},
                 {"code":401,"indent":0,"parameters":["Hello world!"]},
                 {"code":102,"indent":0,"parameters":[["Yes","No"],1,0,2,0]}
             ]}]}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            data.join("CommonEvents.json"),
+            r#"[null,{"id":1,"name":"CE_Internal_Name","list":[{"code":401,"indent":0,"parameters":["Common line"]}]}]"#,
         )
         .unwrap();
         let engine = detect_engine(&root).unwrap();
@@ -1558,6 +1960,17 @@ mod tests {
         let entries = extract_entries(&engine, &backup).unwrap();
         assert!(entries.iter().any(|entry| {
             entry.file == "System.json" && entry.pointer == "/gameTitle" && entry.source == "Test Game"
+        }));
+        assert!(entries.iter().any(|entry| {
+            entry.file == "Map001.json"
+                && entry.pointer == "/events/1/pages/0/list/0/parameters/4"
+                && entry.source == "SpeakerAlice"
+        }));
+        assert!(!entries.iter().any(|entry| entry.source == "Actor1_Face"));
+        assert!(!entries.iter().any(|entry| entry.file == "MapInfos.json"));
+        assert!(!entries.iter().any(|entry| entry.source == "CE_Internal_Name"));
+        assert!(entries.iter().any(|entry| {
+            entry.file == "CommonEvents.json" && entry.source == "Common line"
         }));
         assert!(entries.iter().any(|entry| {
             entry.file == "Map001.json"
@@ -1691,5 +2104,59 @@ mod tests {
         );
         assert!(!set_pointer(&mut value, "/missing", Value::Null));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn protects_and_restores_rpg_maker_control_codes() {
+        let src = r"\C[2]\N[1]は%1Gを手に入れた！\.\\";
+        let (protected, saved) = protect_control_codes(src);
+        assert_eq!(saved, vec![r"\C[2]", r"\N[1]", "%1", r"\.", r"\\"]);
+        assert_eq!(protected, "XSAKU0XXSAKU1XはXSAKU2XGを手に入れた！XSAKU3XXSAKU4X");
+        let mutated = "xsaku 0 x xsaku1x获得了XSAKU2XG！XSAKU3Xxsaku4x";
+        let restored = restore_control_codes(mutated, &saved);
+        assert_eq!(restored, r"\C[2] \N[1]获得了%1G！\.\\");
+    }
+
+    #[test]
+    fn parses_google_response_and_splits_batch() {
+        let json_resp = r#"[[["你好！\nXSAKUSEPX\n英雄装备了剑。","a",null,null,10]],null,"ja"]"#;
+        let combined = parse_google_single_response(json_resp).unwrap();
+        let parts = split_google_batch(&combined, 2).unwrap();
+        assert_eq!(parts, vec!["你好！", "英雄装备了剑。"]);
+        assert!(split_google_batch(&combined, 3).is_none());
+    }
+
+    #[test]
+    fn collects_batch_respecting_char_budget() {
+        let project = TranslationProject {
+            version: PROJECT_VERSION,
+            engine: "mv".into(),
+            target_lang: "zh-CN".into(),
+            data_dir: "www/data".into(),
+            created_at: "t".into(),
+            updated_at: "t".into(),
+            applied_at: None,
+            entries: vec![
+                TranslationEntry { file: "a".into(), pointer: "/0".into(), source: "12345".into(), target: String::new(), kind: "d".into() },
+                TranslationEntry { file: "a".into(), pointer: "/1".into(), source: "12345".into(), target: String::new(), kind: "d".into() },
+                TranslationEntry { file: "a".into(), pointer: "/2".into(), source: "67890".into(), target: String::new(), kind: "d".into() },
+                TranslationEntry { file: "a".into(), pointer: "/3".into(), source: "abcdef".into(), target: String::new(), kind: "d".into() },
+            ],
+        };
+        let batch = collect_next_batch(&project, 10, 10);
+        assert_eq!(batch, vec!["12345", "67890"]);
+    }
+
+    #[test]
+    fn normalizes_legacy_bing_config_to_free() {
+        let mut cfg = TranslationConfig {
+            provider: "bing".into(),
+            free_engine: String::new(),
+            ..Default::default()
+        };
+        cfg.normalize();
+        assert_eq!(cfg.provider, "free");
+        assert_eq!(cfg.free_engine, "auto");
+        validate_config(&cfg).unwrap();
     }
 }

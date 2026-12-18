@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { api, errorText } from "../api";
 import { askConfirm } from "../confirm";
 import type { TranslationConfig, TranslationStatus } from "../types";
@@ -24,6 +24,7 @@ const translating = ref(false);
 const applying = ref(false);
 const restoring = ref(false);
 const importing = ref(false);
+const exporting = ref(false);
 const overwriteMtool = ref(true);
 const testing = ref(false);
 const cancelRequested = ref(false);
@@ -34,11 +35,21 @@ const testError = ref(false);
 let loadSeq = 0;
 
 const busy = computed(
-  () => extracting.value || translating.value || applying.value || restoring.value || importing.value,
+  () =>
+    extracting.value ||
+    translating.value ||
+    applying.value ||
+    restoring.value ||
+    importing.value ||
+    exporting.value,
 );
 const providerLabel = computed(() => {
-  if (config.value?.provider === "bing") return "必应免费翻译";
-  if (config.value?.provider === "online") return "在线接口";
+  if (config.value?.provider === "free") {
+    if (config.value.free_engine === "google") return "免费翻译（谷歌）";
+    if (config.value.free_engine === "bing") return "免费翻译（必应）";
+    return "免费翻译（谷歌/必应自动切换）";
+  }
+  if (config.value?.provider === "online") return "在线 API";
   return "本地模型";
 });
 
@@ -147,9 +158,6 @@ async function translateAll() {
       progressText.value = `已翻译 ${res.status.translated} / ${res.status.total}`;
       emit("changed");
       if (res.remaining <= 0 || res.batch <= 0 || res.translated <= 0) break;
-      if (config.value?.provider === "bing") {
-        await new Promise((resolve) => window.setTimeout(resolve, 1000));
-      }
     }
     if (cancelRequested.value) {
       emit("toast", "已停止翻译（当前批次已完成）");
@@ -247,6 +255,33 @@ async function importMtool() {
   }
 }
 
+async function exportMtool() {
+  if (!status.value || status.value.translated === 0 || busy.value) return;
+  let picked: string | null;
+  try {
+    picked = await saveDialog({
+      title: "导出为 MTool 翻译文件",
+      defaultPath: "ManualTransFile.json",
+      filters: [{ name: "MTool JSON", extensions: ["json"] }],
+    });
+  } catch (e) {
+    emit("toast", errorText(e), true);
+    return;
+  }
+  if (!picked) return;
+  exporting.value = true;
+  errorMsg.value = "";
+  try {
+    const res = await api.translationExportMtool(props.gameId, picked);
+    emit("toast", `已导出 ${res.exported} 条译文到 MTool JSON`);
+  } catch (e) {
+    errorMsg.value = errorText(e);
+    emit("toast", errorMsg.value, true);
+  } finally {
+    exporting.value = false;
+  }
+}
+
 async function testConnection() {
   if (!config.value || testing.value) return;
   testing.value = true;
@@ -330,6 +365,9 @@ function close() {
             <button :disabled="busy || !status.supported" @click="importMtool">
               {{ importing ? "导入中…" : "导入 MTool 翻译" }}
             </button>
+            <button :disabled="busy || status.translated === 0" @click="exportMtool">
+              {{ exporting ? "导出中…" : "导出 MTool 翻译" }}
+            </button>
             <label class="tr-check" title="勾选后用 MTool 译文覆盖已有译文；不勾选只补全空白译文">
               <input v-model="overwriteMtool" type="checkbox" :disabled="busy" />
               覆盖已有译文
@@ -350,11 +388,19 @@ function close() {
         <section v-if="config" class="tr-config">
           <h4>翻译接口设置</h4>
           <div class="tr-row">
-            <label>接口</label>
+            <label>翻译渠道</label>
             <select v-model="config.provider">
+              <option value="free">免费翻译（免 Key：谷歌 / 必应）</option>
+              <option value="online">在线 API（OpenAI 兼容）</option>
               <option value="local">本地模型（Ollama 兼容）</option>
-              <option value="online">在线接口（OpenAI 兼容）</option>
-              <option value="bing">必应翻译（微软免费通道，免 Key）</option>
+            </select>
+          </div>
+          <div v-if="config.provider === 'free'" class="tr-row">
+            <label>免费通道</label>
+            <select v-model="config.free_engine">
+              <option value="auto">自动切换（谷歌优先，限流自动切必应 · 推荐）</option>
+              <option value="google">仅谷歌免费翻译</option>
+              <option value="bing">仅微软必应免费翻译</option>
             </select>
           </div>
           <div class="tr-row">
@@ -396,8 +442,8 @@ function close() {
             </div>
           </template>
           <p v-else class="tr-hint">
-            使用微软 Edge 的免费网页翻译通道，无需 API Key；请先在 SakuGame 设置里配置可用的网络/代理。
-            该通道为公共接口，批量较大时可能被限流；建议每批 100 条，遇到 429/503 会自动重试并退避。
+            免 API Key 免费翻译，内置 RPG Maker 控制符（\N[1]、\C[2]、%1 等）自动保护与多轮批量落盘。
+            推荐“自动切换”：默认走谷歌免费接口，遇限流或网络异常自动无缝切到微软必应通道；请在 SakuGame 设置里按需配置代理。
           </p>
           <div class="tr-row">
             <label>每批条数</label>

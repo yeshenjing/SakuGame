@@ -212,6 +212,7 @@ pub fn run() {
             commands::translation_apply,
             commands::translation_restore,
             commands::translation_import_mtool,
+            commands::translation_export_mtool,
             commands::translation_test,
         ])
         .build(tauri::generate_context!())

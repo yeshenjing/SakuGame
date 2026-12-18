@@ -6127,6 +6127,16 @@ pub fn translation_import_mtool(
 }
 
 #[tauri::command]
+pub fn translation_export_mtool(
+    state: State<'_, AppState>,
+    game_id: i64,
+    path: String,
+) -> AppResult<translation::TranslationExportResult> {
+    let root = resolve_translation_root(&state.db, game_id)?;
+    translation::export_mtool(&state.db, &root, Path::new(&path))
+}
+
+#[tauri::command]
 pub async fn translation_translate_batch(
     state: State<'_, AppState>,
     game_id: i64,

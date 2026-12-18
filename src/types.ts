@@ -936,6 +936,7 @@ export interface ActiveProvider {
 /** RPG Maker MV/MZ 文本翻译接口配置 */
 export interface TranslationConfig {
   provider: string;
+  free_engine: string;
   target_lang: string;
   source_lang: string;
   batch_size: number;
@@ -975,5 +976,11 @@ export interface TranslationImportResult {
   matched: number;
   updated: number;
   skipped: number;
+  status: TranslationStatus;
+}
+
+export interface TranslationExportResult {
+  file: string;
+  exported: number;
   status: TranslationStatus;
 }
