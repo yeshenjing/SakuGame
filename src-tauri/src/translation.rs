@@ -1229,7 +1229,7 @@ fn value_to_string(value: &Value) -> Option<String> {
 fn control_code_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\\(?:[A-Za-z]+(?:\[\d+\]|<[^>]*>)|[\.\|\!\>\<\^\{\}\$G\\])|%\d+")
+        Regex::new(r"\\(?:[A-Za-z]+(?:\[\d+\]|<[^>]*>)|[.|!><{}$G^\\])|%\d+")
             .expect("valid RPG Maker control code regex")
     })
 }
