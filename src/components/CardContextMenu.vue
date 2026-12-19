@@ -149,6 +149,22 @@ function edit() {
   emit("close");
 }
 
+async function openFolder() {
+  const game = props.game;
+  if (!game) return;
+  try {
+    const detail = await api.getGame(game.id);
+    if (!detail.absolute_path) {
+      emit("toast", "当前游戏目录不可达（请检查仓库盘符）", true);
+      return;
+    }
+    await api.openInExplorer(detail.absolute_path, false);
+    emit("close");
+  } catch (e) {
+    emit("toast", `打开目录失败：${errorText(e)}`, true);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 个人偏好：游玩状态 / 评分 / 短评
 // ---------------------------------------------------------------------------
@@ -311,6 +327,7 @@ function statusLabel(status: PlayProgressStatus): string {
           >
             {{ launchBusy ? "启动中…" : "▶ 启动游戏" }}
           </button>
+          <button type="button" class="ctx-menu-action" @click="openFolder">📂 打开目录</button>
           <button type="button" class="ctx-menu-action" @click="openDetail">打开详情</button>
           <button type="button" class="ctx-menu-action" @click="edit">编辑完整档案</button>
         </div>

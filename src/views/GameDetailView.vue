@@ -1228,6 +1228,19 @@ function openEditArchive() {
   editOpen.value = true;
 }
 
+async function openGameFolder() {
+  const target = detail.value?.absolute_path;
+  if (!target) {
+    emit("toast", "当前游戏目录不可达（请检查仓库盘符）", true);
+    return;
+  }
+  try {
+    await api.openInExplorer(target, false);
+  } catch (e) {
+    emit("toast", `打开目录失败：${errorText(e)}`, true);
+  }
+}
+
 /** v0.7.0 v2：从启动方式摘要直达「编辑档案 → 插件配置」页签 */
 function openLaunchConfigTab() {
   editTab.value = "plugins";
@@ -1366,6 +1379,13 @@ onUnmounted(() => {
     <div class="detail-topbar">
       <button class="gdet-back" @click="emit('back')">← 返回</button>
       <div class="detail-topbar-right">
+        <button
+          :disabled="!detail.absolute_path"
+          :title="detail.absolute_path || '游戏目录不可达'"
+          @click="openGameFolder"
+        >
+          📂 打开目录
+        </button>
         <button class="pill-meta-btn" @click="metaDialogOpen = true">⬇ 下载元数据</button>
         <button class="pill-edit-btn" @click="openEditArchive">✎ 编辑档案</button>
         <button :disabled="rescanning" @click="rescan">档案重扫</button>
