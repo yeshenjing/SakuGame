@@ -171,25 +171,27 @@ let lastActorSnap: { id: number; level: number; exp: number; params: number[] } 
 
 watch(selectedActor, (a) => {
   if (!a) return;
-  const switched = !lastActorSnap || lastActorSnap.id !== a.id;
   selectedActorId.value = a.id;
   const curExp = a.exp ?? 0;
   const curParams = a.params || [];
-  if (switched || lastActorSnap.level !== a.level) {
+  const prev = lastActorSnap;
+  if (!prev || prev.id !== a.id) {
     levelInput.value = String(a.level);
-  }
-  if (switched || lastActorSnap.exp !== curExp) {
     expInput.value = String(curExp);
-  }
-  if (switched) {
     const pd: Record<number, string> = {};
     curParams.forEach((v, idx) => {
       pd[idx] = String(v);
     });
     paramDraft.value = pd;
   } else {
+    if (prev.level !== a.level) {
+      levelInput.value = String(a.level);
+    }
+    if (prev.exp !== curExp) {
+      expInput.value = String(curExp);
+    }
     curParams.forEach((v, idx) => {
-      if (lastActorSnap!.params[idx] !== v) {
+      if (prev.params[idx] !== v) {
         paramDraft.value[idx] = String(v);
       }
     });
