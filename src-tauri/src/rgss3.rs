@@ -19,6 +19,9 @@ use crate::error::{AppError, AppResult};
 
 const RGSSAD_MAGIC: &[u8; 8] = b"RGSSAD\0\x03";
 const CREATED_FILES_JSON: &str = ".saku_created_files.json";
+const ARCHIVE_BACKUP_DIR: &str = "archive_backup";
+const ARCHIVE_NAME: &str = "Game.rgss3a";
+const UNPACKED_FILES_JSON: &str = "unpacked_files.json";
 const SCRIPTS_FILE: &str = "Scripts.rvdata2";
 const SAKU_FONT_FIX_NAME: &str = "SakuFontFix";
 const SAKU_FONT_FIX_ID: i32 = 990_001;
@@ -2157,6 +2160,237 @@ pub fn restore_vxace_translations(root: &Path, backup_dir: &Path) -> AppResult<u
 }
 
 // ---------------------------------------------------------------------------
+// Game.rgss3a 解包（散装化）与还原
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct VxAceArchiveStatus {
+    pub is_vxace: bool,
+    pub has_rgss3a: bool,
+    pub has_backup: bool,
+    pub archive_size: u64,
+    pub can_unpack: bool,
+    pub can_restore: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct VxAceUnpackResult {
+    pub unpacked_files: usize,
+    pub skipped_existing: usize,
+    pub archive_backup_path: String,
+    pub status: VxAceArchiveStatus,
+}
+
+fn archive_backup_dir(root: &Path) -> PathBuf {
+    root.join(".saku").join(ARCHIVE_BACKUP_DIR)
+}
+
+fn backup_archive_path(root: &Path) -> PathBuf {
+    archive_backup_dir(root).join(ARCHIVE_NAME)
+}
+
+fn unpacked_files_manifest_path(root: &Path) -> PathBuf {
+    archive_backup_dir(root).join(UNPACKED_FILES_JSON)
+}
+
+pub fn vxace_archive_status(root: &Path) -> VxAceArchiveStatus {
+    let is_vxace = is_vxace_root(root);
+    let archive_path = root.join(ARCHIVE_NAME);
+    let backup_path = backup_archive_path(root);
+    let has_rgss3a = archive_path.is_file();
+    let has_backup = backup_path.is_file();
+    let archive_size = if has_rgss3a {
+        fs::metadata(&archive_path).map(|meta| meta.len()).unwrap_or(0)
+    } else if has_backup {
+        fs::metadata(&backup_path).map(|meta| meta.len()).unwrap_or(0)
+    } else {
+        0
+    };
+    VxAceArchiveStatus {
+        is_vxace,
+        has_rgss3a,
+        has_backup,
+        archive_size,
+        can_unpack: is_vxace && has_rgss3a,
+        can_restore: has_backup && !has_rgss3a,
+    }
+}
+
+/// 将加密包条目名规范化为安全的相对路径（`/` 分隔）；非法条目返回 `None`。
+fn safe_archive_rel_path(name: &str) -> Option<String> {
+    let normalized = name.replace('\\', "/");
+    // 拒绝 UNC/绝对网络路径。
+    if normalized.starts_with("//") {
+        return None;
+    }
+    let trimmed = normalized.trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.contains(':') || trimmed.contains('\0') {
+        return None;
+    }
+    if !trimmed
+        .split('/')
+        .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn load_string_list(path: &Path) -> AppResult<Vec<String>> {
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let text = fs::read_to_string(path)?;
+    let list: Vec<String> = serde_json::from_str(&text).map_err(|e| {
+        AppError::InvalidInput(format!("SakuGame 文件清单损坏 {}：{e}", path.display()))
+    })?;
+    Ok(list)
+}
+
+fn save_string_list(path: &Path, list: &[String]) -> AppResult<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let bytes = serde_json::to_vec(list)
+        .map_err(|e| AppError::Internal(format!("序列化 SakuGame 文件清单失败：{e}")))?;
+    write_atomic(path, &bytes)
+}
+
+fn merge_string_lists(mut base: Vec<String>, extra: &[String]) -> Vec<String> {
+    for item in extra {
+        if !base.iter().any(|existing| existing.eq_ignore_ascii_case(item)) {
+            base.push(item.clone());
+        }
+    }
+    base.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+    base.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    base
+}
+
+fn remove_empty_parents(root: &Path, start: Option<&Path>) {
+    let mut current = start;
+    while let Some(dir) = current {
+        if dir == root || !dir.starts_with(root) || !dir.is_dir() {
+            break;
+        }
+        let empty = fs::read_dir(dir)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false);
+        if !empty {
+            break;
+        }
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        current = dir.parent();
+    }
+}
+
+/// 解包 `Game.rgss3a` 为散装文件：先完整校验加密包，绝不覆盖已存在的散装文件，
+/// 登记本次新建文件清单，再把加密包移入 `.saku/archive_backup/` 作为原始备份。
+pub fn unpack_rgss3a_with_backup(root: &Path) -> AppResult<VxAceUnpackResult> {
+    let archive_path = root.join(ARCHIVE_NAME);
+    if !archive_path.is_file() {
+        return Err(AppError::InvalidInput(
+            "该游戏目录不存在 Game.rgss3a 加密包".into(),
+        ));
+    }
+    let bytes = fs::read(&archive_path)?;
+    let archive = Rgss3aArchive::parse(bytes)
+        .map_err(|e| AppError::InvalidInput(format!("Game.rgss3a 加密包非法：{e}")))?;
+    let backup_dir = archive_backup_dir(root);
+    fs::create_dir_all(&backup_dir)?;
+
+    let mut unpacked_files = 0usize;
+    let mut skipped_existing = 0usize;
+    let mut created_files: Vec<String> = Vec::new();
+    for entry in &archive.entries {
+        let Some(rel) = safe_archive_rel_path(&entry.name) else {
+            continue;
+        };
+        let dest = root.join(&rel);
+        if dest.exists() {
+            skipped_existing += 1;
+            continue;
+        }
+        let data = archive
+            .read_entry(entry)
+            .map_err(|e| AppError::InvalidInput(format!("解密 {rel} 失败：{e}")))?;
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&dest, &data)?;
+        created_files.push(rel);
+        unpacked_files += 1;
+    }
+
+    let manifest_path = unpacked_files_manifest_path(root);
+    let existing = load_string_list(&manifest_path)?;
+    let merged = merge_string_lists(existing, &created_files);
+    save_string_list(&manifest_path, &merged)?;
+
+    let backup_path = backup_archive_path(root);
+    if backup_path.exists() {
+        // 已有真正原始备份，绝不覆盖；当前加密包视为多余副本。
+        fs::remove_file(&archive_path)?;
+    } else {
+        fs::rename(&archive_path, &backup_path)?;
+    }
+
+    Ok(VxAceUnpackResult {
+        unpacked_files,
+        skipped_existing,
+        archive_backup_path: backup_path.to_string_lossy().to_string(),
+        status: vxace_archive_status(root),
+    })
+}
+
+/// 从 `.saku/archive_backup/Game.rgss3a` 还原加密包，并清理解包时新建的散装文件与空目录。
+pub fn restore_rgss3a_from_backup(root: &Path) -> AppResult<VxAceArchiveStatus> {
+    let backup_path = backup_archive_path(root);
+    if !backup_path.is_file() {
+        return Err(AppError::InvalidInput(
+            "未找到 Game.rgss3a 原始备份，无法还原".into(),
+        ));
+    }
+    let archive_path = root.join(ARCHIVE_NAME);
+    if archive_path.is_file() {
+        return Err(AppError::InvalidInput(
+            "游戏目录已存在 Game.rgss3a，无法还原".into(),
+        ));
+    }
+    fs::rename(&backup_path, &archive_path)?;
+
+    let backup_dir = archive_backup_dir(root);
+    let manifest_path = unpacked_files_manifest_path(root);
+    if manifest_path.is_file() {
+        let files = load_string_list(&manifest_path)?;
+        for rel in &files {
+            let Some(rel) = safe_archive_rel_path(rel) else {
+                continue;
+            };
+            let path = root.join(&rel);
+            if path.is_file() {
+                fs::remove_file(&path)?;
+                remove_empty_parents(root, path.parent());
+            }
+        }
+        fs::remove_file(&manifest_path)?;
+    }
+
+    if backup_dir.is_dir() {
+        let empty = fs::read_dir(&backup_dir)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false);
+        if empty {
+            let _ = fs::remove_dir(&backup_dir);
+        }
+    }
+
+    Ok(vxace_archive_status(root))
+}
+
+// ---------------------------------------------------------------------------
 // 单元测试
 // ---------------------------------------------------------------------------
 
@@ -2995,5 +3229,92 @@ mod tests {
             system_fixture
         );
         let _ = fs::remove_dir_all(&base_b);
+    }
+
+    #[test]
+    fn unpacks_and_restores_rgss3a_preserving_existing_loose_files() {
+        let base = unique_temp_dir("unpack");
+        let root = base.join("game");
+        fs::create_dir_all(root.join("Data")).unwrap();
+
+        let actors_archive: &[u8] = b"archive-actors-bytes";
+        let scripts_archive: &[u8] = b"archive-scripts-bytes";
+        let window_archive: &[u8] = b"archive-window-png-bytes";
+        let archive_bytes = build_rgss3a(
+            0x1122_3344,
+            &[
+                ("Data/Actors.rvdata2", actors_archive),
+                ("Data/Scripts.rvdata2", scripts_archive),
+                ("Graphics/System/Window.png", window_archive),
+            ],
+        );
+        let archive_path = root.join("Game.rgss3a");
+        fs::write(&archive_path, &archive_bytes).unwrap();
+        let loose_actors = root.join("Data").join("Actors.rvdata2");
+        let loose_actors_bytes: &[u8] = b"existing-translated-actors";
+        fs::write(&loose_actors, loose_actors_bytes).unwrap();
+
+        let status_before = vxace_archive_status(&root);
+        assert!(status_before.is_vxace);
+        assert!(status_before.has_rgss3a);
+        assert!(!status_before.has_backup);
+        assert_eq!(status_before.archive_size, archive_bytes.len() as u64);
+        assert!(status_before.can_unpack);
+        assert!(!status_before.can_restore);
+
+        let result = unpack_rgss3a_with_backup(&root).unwrap();
+        assert_eq!(result.unpacked_files, 2);
+        assert_eq!(result.skipped_existing, 1);
+        let backup_path = root
+            .join(".saku")
+            .join("archive_backup")
+            .join("Game.rgss3a");
+        assert_eq!(
+            result.archive_backup_path.as_str(),
+            backup_path.to_string_lossy().as_ref()
+        );
+        assert!(!archive_path.exists());
+        assert_eq!(fs::read(&backup_path).unwrap(), archive_bytes);
+        assert_eq!(fs::read(&loose_actors).unwrap(), loose_actors_bytes);
+        assert_eq!(
+            fs::read(root.join("Data").join("Scripts.rvdata2")).unwrap(),
+            scripts_archive
+        );
+        assert_eq!(
+            fs::read(root.join("Graphics").join("System").join("Window.png")).unwrap(),
+            window_archive
+        );
+        let manifest_path = root
+            .join(".saku")
+            .join("archive_backup")
+            .join("unpacked_files.json");
+        let manifest: Vec<String> =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert_eq!(
+            manifest,
+            vec![
+                "Data/Scripts.rvdata2".to_string(),
+                "Graphics/System/Window.png".to_string()
+            ]
+        );
+        assert!(result.status.has_backup);
+        assert!(!result.status.has_rgss3a);
+        assert!(result.status.can_restore);
+        assert!(!result.status.can_unpack);
+
+        let restored = restore_rgss3a_from_backup(&root).unwrap();
+        assert_eq!(fs::read(&archive_path).unwrap(), archive_bytes);
+        assert!(restored.is_vxace);
+        assert!(restored.has_rgss3a);
+        assert!(!restored.has_backup);
+        assert_eq!(restored.archive_size, archive_bytes.len() as u64);
+        assert!(restored.can_unpack);
+        assert!(!restored.can_restore);
+        assert!(!root.join("Data").join("Scripts.rvdata2").exists());
+        assert!(!root.join("Graphics").join("System").join("Window.png").exists());
+        assert!(!root.join("Graphics").exists());
+        assert_eq!(fs::read(&loose_actors).unwrap(), loose_actors_bytes);
+        assert!(!manifest_path.exists());
+        let _ = fs::remove_dir_all(&base);
     }
 }

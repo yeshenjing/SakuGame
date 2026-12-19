@@ -37,6 +37,7 @@ import type {
   TransferTaskView,
   VersionState,
   VideoAvailability,
+  VxAceArchiveStatus,
 } from "../types";
 
 const props = defineProps<{
@@ -79,6 +80,56 @@ const isVxAce = computed(() => {
   if (!d) return false;
   return d.engine_kind === "vxace" || d.game_engine === "vxace";
 });
+// VX Ace 加密包（Game.rgss3a）解包 / 还原状态
+const vxaceArchive = ref<VxAceArchiveStatus | null>(null);
+const vxaceArchiveBusy = ref(false);
+
+async function onVxAceUnpack() {
+  if (!vxaceArchive.value || vxaceArchiveBusy.value) return;
+  const size = formatBytes(vxaceArchive.value.archive_size);
+  const ok = await askConfirm(
+    "解包加密包",
+    `将解包 Game.rgss3a 加密包（约 ${size}）。\n\n` +
+      "原包将无损移至 .saku/archive_backup/Game.rgss3a 备份，不会删除；\n" +
+      "已有散装文件不会被覆盖；\n" +
+      "解包后启动游戏即可自动弹出实时修改器与热载入翻译，随时可一键还原。",
+    { confirmText: "开始解包" },
+  );
+  if (!ok) return;
+  vxaceArchiveBusy.value = true;
+  try {
+    const res = await api.vxaceUnpackArchive(props.gameId);
+    vxaceArchive.value = res.status;
+    emit(
+      "toast",
+      `已解包 ${res.unpacked_files} 个文件（跳过已有 ${res.skipped_existing} 个），启动游戏即可自动启用 VX Ace 实时修改器！`,
+    );
+  } catch (e) {
+    emit("toast", errorText(e), true);
+  } finally {
+    vxaceArchiveBusy.value = false;
+  }
+}
+
+async function onVxAceRestore() {
+  if (!vxaceArchive.value || vxaceArchiveBusy.value) return;
+  const ok = await askConfirm(
+    "还原加密包",
+    "将把 Game.rgss3a 原包移回游戏根目录，并清理本次解出的散装文件。\n\n" +
+      "若已注入修改器，也会自动还原 Game.ini。",
+    { confirmText: "还原加密包" },
+  );
+  if (!ok) return;
+  vxaceArchiveBusy.value = true;
+  try {
+    vxaceArchive.value = await api.vxaceRestoreArchive(props.gameId);
+    emit("toast", "已无痕还原 Game.rgss3a 加密包");
+  } catch (e) {
+    emit("toast", errorText(e), true);
+  } finally {
+    vxaceArchiveBusy.value = false;
+  }
+}
 
 // v0.6.0 v2：启动项专门小弹窗（已缓存但未配置启动项时取代编辑档案入口）
 const launchOpen = ref(false);
@@ -723,6 +774,20 @@ async function load() {
   try {
     const d = await api.getGame(props.gameId);
     detail.value = d;
+    // VX Ace 加密包状态：非 VX Ace 时清空，VX Ace 时异步查询（失败静默置 null）
+    if (isVxAce.value) {
+      const gameId = props.gameId;
+      void api
+        .vxaceArchiveStatus(gameId)
+        .then((s) => {
+          if (props.gameId === gameId) vxaceArchive.value = s;
+        })
+        .catch(() => {
+          if (props.gameId === gameId) vxaceArchive.value = null;
+        });
+    } else {
+      vxaceArchive.value = null;
+    }
     // 先复位离线态，避免切档案时沿用上一个仓库的判定
     repoOffline.value = false;
     void loadRepoState();
@@ -1398,6 +1463,24 @@ onUnmounted(() => {
           @click="translationOpen = true"
         >
           🌐 翻译
+        </button>
+        <button
+          v-if="isVxAce && vxaceArchive?.can_unpack"
+          class="pill-trans-btn"
+          :disabled="vxaceArchiveBusy"
+          title="解包 Game.rgss3a 并无损备份原包，解包后启动游戏即可自动弹出实时修改器与热载入翻译，随时可一键还原"
+          @click="onVxAceUnpack"
+        >
+          {{ vxaceArchiveBusy ? "解包中…" : "📦 解包启修改器" }}
+        </button>
+        <button
+          v-else-if="isVxAce && vxaceArchive?.can_restore"
+          class="pill-trans-btn"
+          :disabled="vxaceArchiveBusy"
+          title="把 Game.rgss3a 原包移回根目录并清理本次解出的文件，若已注入修改器也会自动还原 Game.ini"
+          @click="onVxAceRestore"
+        >
+          {{ vxaceArchiveBusy ? "还原中…" : "↩ 还原加密包" }}
         </button>
         <button
           :disabled="!detail.absolute_path"

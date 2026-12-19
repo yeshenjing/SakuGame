@@ -1250,3 +1250,21 @@ export interface LaunchRuntimePreflight {
   download_url: string;
   reason: string;
 }
+
+// ---- VX Ace 加密包（Game.rgss3a）解包 / 还原 ----
+
+export interface VxAceArchiveStatus {
+  is_vxace: boolean;
+  has_rgss3a: boolean;
+  has_backup: boolean;
+  archive_size: number;
+  can_unpack: boolean;
+  can_restore: boolean;
+}
+
+export interface VxAceUnpackResult {
+  unpacked_files: number;
+  skipped_existing: number;
+  archive_backup_path: string;
+  status: VxAceArchiveStatus;
+}

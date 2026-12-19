@@ -35,6 +35,7 @@ use crate::models::{
 use crate::play_monitor;
 use crate::play_monitor::PlayMonitor;
 use crate::recommend;
+use crate::rgss3;
 use crate::runtime_env;
 use crate::scanner::{self, ScanConfig, ScanControl};
 use crate::state::{ActiveScan, AppState, ScanSlot};
@@ -7148,6 +7149,58 @@ pub fn translation_update_entry(
 ) -> AppResult<translation::TranslationStatus> {
     let root = resolve_translation_root(&state.db, game_id)?;
     translation::update_entry(&state.db, &root, index, target, sync_same_source)
+}
+
+#[tauri::command]
+pub fn vxace_archive_status(
+    state: State<'_, AppState>,
+    game_id: i64,
+) -> AppResult<rgss3::VxAceArchiveStatus> {
+    let root = match resolve_translation_root(&state.db, game_id) {
+        Ok(root) => root,
+        Err(_) => {
+            // 路径不可达时返回全 false 的默认状态，不阻断前端展示。
+            return Ok(rgss3::VxAceArchiveStatus {
+                is_vxace: false,
+                has_rgss3a: false,
+                has_backup: false,
+                archive_size: 0,
+                can_unpack: false,
+                can_restore: false,
+            });
+        }
+    };
+    Ok(rgss3::vxace_archive_status(&root))
+}
+
+#[tauri::command]
+pub async fn vxace_unpack_archive(
+    state: State<'_, AppState>,
+    game_id: i64,
+) -> AppResult<rgss3::VxAceUnpackResult> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = resolve_translation_root(&db, game_id)?;
+        rgss3::unpack_rgss3a_with_backup(&root)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("解包 Game.rgss3a 失败：{e}")))?
+}
+
+#[tauri::command]
+pub async fn vxace_restore_archive(
+    state: State<'_, AppState>,
+    game_id: i64,
+) -> AppResult<rgss3::VxAceArchiveStatus> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = resolve_translation_root(&db, game_id)?;
+        // 修改器会改动 Game.ini，还原加密包前先尽力卸载并还原配置（未安装时忽略错误）。
+        let _ = crate::cheat::uninstall(&db, &root);
+        rgss3::restore_rgss3a_from_backup(&root)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("还原 Game.rgss3a 失败：{e}")))?
 }
 
 #[tauri::command]

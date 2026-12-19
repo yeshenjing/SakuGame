@@ -70,6 +70,8 @@ import type {
   UnblockOutcome,
   VersionState,
   VideoAvailability,
+  VxAceArchiveStatus,
+  VxAceUnpackResult,
   WritebackCandidates,
 } from "./types";
 
@@ -517,6 +519,14 @@ export const api = {
       runtimeId,
       sourceDir: sourceDir ?? null,
     }),
+
+  // ---- VX Ace 加密包（Game.rgss3a）解包 / 还原 ----
+  vxaceArchiveStatus: (gameId: number) =>
+    invoke<VxAceArchiveStatus>("vxace_archive_status", { gameId }),
+  vxaceUnpackArchive: (gameId: number) =>
+    invoke<VxAceUnpackResult>("vxace_unpack_archive", { gameId }),
+  vxaceRestoreArchive: (gameId: number) =>
+    invoke<VxAceArchiveStatus>("vxace_restore_archive", { gameId }),
 };
 
 export function onScanProgress(cb: (p: ScanProgress) => void): Promise<UnlistenFn> {
