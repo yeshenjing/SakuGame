@@ -204,7 +204,7 @@ mod win_reg {
     use std::os::windows::ffi::OsStrExt;
 
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+        RegCloseKey, RegCreateKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
         RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE,
         KEY_SET_VALUE, REG_SZ,
     };
@@ -287,19 +287,7 @@ mod win_reg {
     pub fn write_hkcu_string(subkey: &str, value: &str, data: &str) -> Result<(), String> {
         let subkey_w = wide(subkey);
         let mut hkey: HKEY = std::ptr::null_mut();
-        let rc = unsafe {
-            RegCreateKeyExW(
-                HKEY_CURRENT_USER,
-                subkey_w.as_ptr(),
-                0,
-                std::ptr::null(),
-                0,
-                KEY_SET_VALUE | KEY_QUERY_VALUE,
-                std::ptr::null(),
-                &mut hkey,
-                std::ptr::null_mut(),
-            )
-        };
+        let rc = unsafe { RegCreateKeyW(HKEY_CURRENT_USER, subkey_w.as_ptr(), &mut hkey) };
         if rc != 0 || hkey.is_null() {
             return Err(format!("打开注册表 HKCU\\{subkey} 失败（错误码 {rc}）"));
         }
