@@ -926,7 +926,12 @@ fn detect_rpgm_js(root: &Path) -> Option<CheatEngineInfo> {
             js_dir_rel: "www/js",
             js_dir: mv_js,
         })
-    } else if crate::rgss3::is_vxace_root(root) && root.join("Game.ini").is_file() {
+    } else if crate::rgss3::is_vxace_root(root)
+        && root.join("Game.ini").is_file()
+        && !root.join("Game.rgss3a").is_file()
+    {
+        // RGSS301.dll 在存在 Game.rgss3a 时会强制从加密包内加载 Scripts，
+        // 仅对已解包（无 Game.rgss3a）的 VX Ace 游戏启用零侵入脚本注入，避免误改 Game.ini 导致无法启动。
         Some(CheatEngineInfo {
             engine: "vxace",
             js_dir_rel: "Data",

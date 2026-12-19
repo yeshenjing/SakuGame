@@ -421,7 +421,7 @@ module SakuCheat
     end
 
     def game_ready?
-      defined?($game_party) && $game_party && defined?($game_map) && $game_map && defined?($game_player) && $game_player
+      !!(defined?($game_party) && $game_party && defined?($game_map) && $game_map && defined?($game_player) && $game_player)
     end
 
     def current_map_name
