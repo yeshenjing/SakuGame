@@ -1189,11 +1189,15 @@
               var ed2 = typeof ev2.event === "function" ? ev2.event() : null;
               var page2 = typeof ev2.page === "function" ? ev2.page() : null;
               var hasTransfer = false;
-              if (page2 && Array.isArray(page2.list)) {
-                for (var li = 0; li < page2.list.length; li++) {
-                  if (page2.list[li] && page2.list[li].code === 201) {
-                    hasTransfer = true;
-                    break;
+              var scanPages = page2 ? [page2] : (ed2 && Array.isArray(ed2.pages) ? ed2.pages : []);
+              for (var spi = 0; spi < scanPages.length && !hasTransfer; spi++) {
+                var sp = scanPages[spi];
+                if (sp && Array.isArray(sp.list)) {
+                  for (var li = 0; li < sp.list.length; li++) {
+                    if (sp.list[li] && sp.list[li].code === 201) {
+                      hasTransfer = true;
+                      break;
+                    }
                   }
                 }
               }
@@ -1270,6 +1274,295 @@
             pendingToast = "已触发地图事件 #" + seId;
           } else {
             pendingToast = "未找到地图事件 #" + seId;
+          }
+          break;
+        }
+        case "queryEventDetail": {
+          var qEvId = parseInt(cmd.eventId, 10);
+          var qMid = isGameReady() && window.$gameMap ? $gameMap.mapId() : 0;
+          var qEv = isGameReady() && window.$gameMap && isFinite(qEvId) ? $gameMap.event(qEvId) : null;
+          var qData = qEv && typeof qEv.event === "function" ? qEv.event() : null;
+          if (!qEv || !qData) {
+            pendingQueryResult = {
+              req_id: cmd.reqId || 0,
+              kind: "eventDetail",
+              sub_tab: "minimap",
+              total: 0,
+              rows: [],
+            };
+            break;
+          }
+          var CMD_NAMES = {
+            0: "无",
+            101: "显示文章",
+            401: "文章内容",
+            102: "显示选项",
+            402: "选项分支",
+            403: "选项取消",
+            103: "数值输入",
+            104: "物品选择",
+            105: "滚动文字",
+            108: "注释",
+            408: "注释续行",
+            111: "条件分歧",
+            411: "否则",
+            412: "分歧结束",
+            112: "循环",
+            413: "循环结束",
+            113: "跳出循环",
+            115: "中止事件",
+            117: "公共事件",
+            118: "标签",
+            119: "跳转至标签",
+            121: "控制开关",
+            122: "控制变量",
+            123: "控制独立开关",
+            124: "控制计时器",
+            125: "增减金钱",
+            126: "增减物品",
+            127: "增减武器",
+            128: "增减防具",
+            129: "增减队员",
+            201: "传送玩家",
+            203: "设置事件位置",
+            205: "设置移动路径",
+            211: "更改透明状态",
+            212: "显示动画",
+            213: "显示气泡图标",
+            214: "暂时消除事件",
+            221: "淡出屏幕",
+            222: "淡入屏幕",
+            223: "更改画面色调",
+            224: "闪烁画面",
+            225: "震动画面",
+            230: "等待",
+            231: "显示图片",
+            232: "移动图片",
+            235: "消除图片",
+            241: "播放 BGM",
+            242: "淡出 BGM",
+            245: "播放 BGS",
+            246: "淡出效果音",
+            249: "播放 ME",
+            250: "播放 SE",
+            251: "停止 SE",
+            301: "战斗处理",
+            302: "商店处理",
+            311: "增减 HP",
+            312: "增减 MP",
+            313: "更改状态",
+            314: "完全恢复",
+            315: "增减经验值",
+            316: "增减等级",
+            317: "增减能力值",
+            318: "增减技能",
+            351: "打开菜单",
+            352: "打开存档",
+            353: "游戏结束",
+            354: "返回标题",
+            355: "脚本",
+            655: "脚本续行",
+            356: "插件指令",
+            357: "插件指令(MZ)",
+          };
+          var swNames = window.$dataSystem && $dataSystem.switches ? $dataSystem.switches : [];
+          var varNames = window.$dataSystem && $dataSystem.variables ? $dataSystem.variables : [];
+          var formatCmdDetail = function (cObj) {
+            var code = cObj.code || 0;
+            var ps = cObj.parameters || [];
+            var tp = null;
+            var detail = "";
+            if (code === 401 || code === 108 || code === 408 || code === 355 || code === 655 || code === 356) {
+              detail = String(ps[0] == null ? "" : ps[0]);
+            } else if (code === 101) {
+              detail = (ps[4] ? "说话人: " + ps[4] + " " : "") + (ps[0] ? "[" + ps[0] + ":" + ps[1] + "]" : "");
+            } else if (code === 121) {
+              var sws = ps[0];
+              var swe = ps[1];
+              var swNm = swNames[sws] || "";
+              detail = (sws === swe ? "#" + sws + " " + swNm : "#" + sws + "~" + swe) + " = " + (ps[2] === 0 ? "ON" : "OFF");
+            } else if (code === 122) {
+              var vs = ps[0];
+              var ve = ps[1];
+              var ops = ["=", "+=", "-=", "*=", "/=", "%="];
+              var opStr = ops[ps[2]] || "=";
+              var vNm = varNames[vs] || "";
+              var rhs = ps[3] === 0 ? String(ps[4]) : ps[3] === 1 ? "变量#" + ps[4] : JSON.stringify(ps.slice(3));
+              detail = (vs === ve ? vs + ": " + vNm : vs + "~" + ve) + " " + opStr + " " + rhs + ";";
+            } else if (code === 123) {
+              detail = "独立开关 " + ps[0] + " = " + (ps[1] === 0 ? "ON" : "OFF");
+            } else if (code === 117) {
+              var ceObj = window.$dataCommonEvents ? $dataCommonEvents[ps[0]] : null;
+              detail = "公共事件 #" + ps[0] + (ceObj && ceObj.name ? ": " + ceObj.name : "");
+            } else if (code === 201) {
+              if (ps[0] === 0) {
+                var tmInfo = window.$dataMapInfos ? $dataMapInfos[ps[1]] : null;
+                var tmName = tmInfo && tmInfo.name ? tmInfo.name : "";
+                detail = "TP: " + ps[1] + (tmName ? ": " + tmName : "") + ", x:" + ps[2] + ", y:" + ps[3];
+                tp = { map_id: ps[1], x: ps[2], y: ps[3] };
+              } else {
+                detail = "变量传送: " + JSON.stringify(ps);
+              }
+            } else if (code === 111) {
+              if (ps[0] === 0) {
+                detail = "开关 #" + ps[1] + " (" + (swNames[ps[1]] || "") + ") == " + (ps[2] === 0 ? "ON" : "OFF");
+              } else if (ps[0] === 1) {
+                var cmp = ["==", ">=", "<=", ">", "<", "!="][ps[4]] || "?";
+                detail = "变量 #" + ps[1] + " (" + (varNames[ps[1]] || "") + ") " + cmp + " " + (ps[2] === 0 ? ps[3] : "变量#" + ps[3]);
+              } else if (ps[0] === 2) {
+                detail = "独立开关 " + ps[1] + " == " + (ps[2] === 0 ? "ON" : "OFF");
+              } else if (ps[0] === 12) {
+                detail = "脚本: " + String(ps[1] || "");
+              } else {
+                detail = JSON.stringify(ps);
+              }
+            } else if (code === 0) {
+              detail = "";
+            } else {
+              try {
+                detail = JSON.stringify(ps);
+              } catch (_) {
+                detail = "";
+              }
+            }
+            return {
+              code: code,
+              title: CMD_NAMES[code] || ("指令 " + code),
+              detail: String(detail || "").slice(0, 320),
+              tp: tp,
+            };
+          };
+
+          var activePage = typeof qEv.page === "function" ? qEv.page() : null;
+          var pagesOut = [];
+          var rawPages = Array.isArray(qData.pages) ? qData.pages : [];
+          for (var pi = 0; pi < rawPages.length; pi++) {
+            var pg = rawPages[pi];
+            if (!pg) continue;
+            var conds = [];
+            var c = pg.conditions || {};
+            if (c.switch1Valid) {
+              conds.push({
+                kind: "switch",
+                label: "开关1",
+                id: c.switch1Id,
+                name: swNames[c.switch1Id] || "",
+                current: !!$gameSwitches.value(c.switch1Id),
+              });
+            }
+            if (c.switch2Valid) {
+              conds.push({
+                kind: "switch",
+                label: "开关2",
+                id: c.switch2Id,
+                name: swNames[c.switch2Id] || "",
+                current: !!$gameSwitches.value(c.switch2Id),
+              });
+            }
+            if (c.variableValid) {
+              conds.push({
+                kind: "variable",
+                label: "变量",
+                id: c.variableId,
+                name: varNames[c.variableId] || "",
+                want: c.variableValue,
+                current: $gameVariables.value(c.variableId),
+              });
+            }
+            if (c.selfSwitchValid) {
+              conds.push({
+                kind: "selfSwitch",
+                label: "独立开关",
+                key: c.selfSwitchCh || "A",
+                current: window.$gameSelfSwitches
+                  ? !!$gameSelfSwitches.value([qMid, qEvId, c.selfSwitchCh || "A"])
+                  : false,
+              });
+            }
+            if (c.itemValid) {
+              var cIt = window.$dataItems ? $dataItems[c.itemId] : null;
+              conds.push({
+                kind: "item",
+                label: "物品",
+                id: c.itemId,
+                name: cIt && cIt.name ? cIt.name : "",
+                current: cIt ? $gameParty.hasItem(cIt) : false,
+              });
+            }
+            if (c.actorValid) {
+              var cAc = window.$dataActors ? $dataActors[c.actorId] : null;
+              conds.push({
+                kind: "actor",
+                label: "角色",
+                id: c.actorId,
+                name: cAc && cAc.name ? cAc.name : "",
+                current: $gameParty.members().some(function (m) { return m.actorId() === c.actorId; }),
+              });
+            }
+            var cmdList = [];
+            var rawList = Array.isArray(pg.list) ? pg.list : [];
+            var maxCmds = Math.min(rawList.length, 500);
+            for (var ci2 = 0; ci2 < maxCmds; ci2++) {
+              var fm = formatCmdDetail(rawList[ci2]);
+              cmdList.push({
+                index: ci2,
+                indent: rawList[ci2].indent || 0,
+                code: fm.code,
+                title: fm.title,
+                detail: fm.detail,
+                tp: fm.tp,
+              });
+            }
+            pagesOut.push({
+              page_index: pi,
+              active: pg === activePage,
+              trigger: pg.trigger || 0,
+              list_len: rawList.length,
+              conditions: conds,
+              commands: cmdList,
+            });
+          }
+          var ssw2 = { A: false, B: false, C: false, D: false };
+          if (window.$gameSelfSwitches) {
+            ssw2.A = !!$gameSelfSwitches.value([qMid, qEvId, "A"]);
+            ssw2.B = !!$gameSelfSwitches.value([qMid, qEvId, "B"]);
+            ssw2.C = !!$gameSelfSwitches.value([qMid, qEvId, "C"]);
+            ssw2.D = !!$gameSelfSwitches.value([qMid, qEvId, "D"]);
+          }
+          pendingQueryResult = {
+            req_id: cmd.reqId || 0,
+            kind: "eventDetail",
+            sub_tab: "minimap",
+            total: pagesOut.length,
+            rows: [
+              {
+                map_id: qMid,
+                id: qEvId,
+                name: qData.name ? String(qData.name) : "EV" + String(qEvId),
+                note: qData.note ? String(qData.note) : "",
+                x: qEv.x,
+                y: qEv.y,
+                self_switches: ssw2,
+                pages: pagesOut,
+              },
+            ],
+          };
+          break;
+        }
+        case "runEventFromIndex": {
+          if (!isGameReady() || !window.$gameMap || !$gameMap._interpreter) break;
+          var rEvId = parseInt(cmd.eventId, 10);
+          var rPageIdx = parseInt(cmd.pageIndex, 10) || 0;
+          var rCmdIdx = parseInt(cmd.cmdIndex, 10) || 0;
+          var rEv = isFinite(rEvId) ? $gameMap.event(rEvId) : null;
+          var rData = rEv && typeof rEv.event === "function" ? rEv.event() : null;
+          var rPage = rData && Array.isArray(rData.pages) ? rData.pages[rPageIdx] : null;
+          if (rPage && Array.isArray(rPage.list) && rCmdIdx < rPage.list.length) {
+            var subList = rPage.list.slice(rCmdIdx);
+            $gameMap._interpreter.setup(subList, rEvId);
+            pendingToast = "已从 #" + rEvId + " Page " + rPageIdx + " 第 " + rCmdIdx + " 行开始执行";
+          } else {
+            pendingToast = "未找到对应事件指令";
           }
           break;
         }

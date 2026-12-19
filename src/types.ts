@@ -1101,7 +1101,7 @@ export interface LiveCheatSnapshot {
   toggles: LiveCheatToggles;
   query_result: {
     req_id: number;
-    kind: "items" | "flags" | "maps" | "minimap" | "commonEvents" | "eventInfo" | "evalResult";
+    kind: "items" | "flags" | "maps" | "minimap" | "eventDetail" | "commonEvents" | "eventInfo" | "evalResult";
     sub_tab: string;
     total: number;
     rows: Array<Record<string, unknown>>;
