@@ -1405,6 +1405,9 @@ onBeforeUnmount(() => {
         <span class="mt-title-text" data-tauri-drag-region>
           Saku 修改器 - {{ activeTabLabel }} - {{ gameTitle }}
         </span>
+        <span v-if="snapshot?.engine" class="mt-conn-chip" data-tauri-drag-region>
+          {{ snapshot.engine === "vxace" ? "VX ACE" : snapshot.engine.toUpperCase() }}
+        </span>
         <span class="mt-conn-chip" :class="{ online: connected, ready }">
           {{ ready ? "已就绪" : connected ? "标题页" : "未连接" }}
         </span>
@@ -3110,7 +3113,9 @@ onBeforeUnmount(() => {
 
         <div class="debug-box flex-1">
           <div class="mt-row mt-row-wrap">
-            <span class="row-label strong">游戏内 JS 控制台 (eval)</span>
+            <span class="row-label strong">
+              {{ snapshot?.engine === "vxace" ? "Ruby 控制台 (eval)" : "游戏内 JS 控制台 (eval)" }}
+            </span>
             <button type="button" class="mt-btn btn-active" @click="runJsEval">执行脚本</button>
             <button
               type="button"
@@ -3138,7 +3143,11 @@ onBeforeUnmount(() => {
             v-model="jsCode"
             class="js-input mono"
             rows="4"
-            placeholder="输入在游戏上下文中执行的 JS 代码..."
+            :placeholder="
+              snapshot?.engine === 'vxace'
+                ? '输入在游戏上下文中执行的 Ruby 代码，例如 $game_party.gold'
+                : '输入在游戏上下文中执行的 JS 代码...'
+            "
             @keydown.ctrl.enter="runJsEval"
           ></textarea>
           <pre class="js-output mono" :class="{ err: !jsOk }">{{

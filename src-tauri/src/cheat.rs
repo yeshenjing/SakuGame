@@ -1,4 +1,4 @@
-//! RPG Maker MV/MZ 独立修改器窗口 + 本地 HTTP 桥接服务 + 自动安全注入/卸载。
+//! RPG Maker MV/MZ/VX Ace 独立修改器窗口 + 本地桥接服务 + 自动安全注入/卸载。
 //!
 //! 架构说明：
 //! - 游戏内只注入极简无 UI 的 `SakuCheat.js`（0 DOM，不遮挡游戏画面，负责左 Ctrl 加速与实时钩子）；
@@ -27,6 +27,11 @@ const PLUGIN_NAME: &str = "SakuCheat";
 const PLUGIN_VERSION: &str = "3.0.0";
 pub const OVERLAY_WINDOW_LABEL: &str = "cheat-overlay";
 const SAKU_CHEAT_JS: &str = include_str!("saku_cheat.js");
+const SAKU_CHEAT_RB: &str = include_str!("saku_cheat.rb");
+const VXACE_SAKU_SCRIPT_ID: i32 = 990_002;
+const VXACE_SAKU_SCRIPT_NAME: &str = "SakuCheat";
+const VXACE_SCRIPTS_INI_VALUE: &str = ".saku\\SakuScripts.rvdata2";
+const VXACE_DEFAULT_SCRIPTS_INI_VALUE: &str = "Data\\Scripts.rvdata2";
 
 const EXPANDED_W: f64 = 900.0;
 const EXPANDED_H: f64 = 560.0;
@@ -319,6 +324,11 @@ impl CheatBridge {
             }
         });
 
+        let ipc_inner = self.inner.clone();
+        std::thread::spawn(move || {
+            run_vxace_file_ipc_loop(ipc_inner);
+        });
+
         Ok((port, token))
     }
 
@@ -503,17 +513,14 @@ fn handle_http_client(mut stream: TcpStream, inner: Arc<Mutex<BridgeInner>>) {
     let _ = stream.write_all(resp.as_bytes());
 }
 
-fn process_poll_payload(body: &[u8], inner: &Arc<Mutex<BridgeInner>>) -> String {
-    let parsed: Value = match serde_json::from_slice(body) {
-        Ok(v) => v,
-        Err(_) => return "{\"commands\":[]}".to_string(),
-    };
+/// 将一次状态上报写入 `BridgeInner`（不触碰 `pending_commands`），token 不匹配返回 `false`。
+fn apply_poll_state(parsed: &Value, inner: &Arc<Mutex<BridgeInner>>) -> bool {
     let Ok(mut guard) = inner.lock() else {
-        return "{\"commands\":[]}".to_string();
+        return false;
     };
     let incoming_token = parsed.get("token").and_then(Value::as_str).unwrap_or("");
     if !guard.token.is_empty() && incoming_token != guard.token {
-        return "{\"commands\":[]}".to_string();
+        return false;
     }
 
     guard.last_seen = Some(Instant::now());
@@ -574,10 +581,119 @@ fn process_poll_payload(body: &[u8], inner: &Arc<Mutex<BridgeInner>>) -> String 
             guard.toast_seq += 1;
         }
     }
+    true
+}
 
-    let commands: Vec<Value> = guard.pending_commands.drain(..).collect();
+fn drain_pending_commands(inner: &Arc<Mutex<BridgeInner>>) -> Vec<Value> {
+    match inner.lock() {
+        Ok(mut guard) => guard.pending_commands.drain(..).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn process_poll_payload(body: &[u8], inner: &Arc<Mutex<BridgeInner>>) -> String {
+    let parsed: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => return "{\"commands\":[]}".to_string(),
+    };
+    if !apply_poll_state(&parsed, inner) {
+        return "{\"commands\":[]}".to_string();
+    }
+    let commands = drain_pending_commands(inner);
     serde_json::to_string(&json!({ "commands": commands }))
         .unwrap_or_else(|_| "{\"commands\":[]}".to_string())
+}
+
+fn escape_tsv_field(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// 将当前实时译文映射转成 `translations.tsv`（每行 `escaped_src\tescaped_dst\n`）。
+fn write_vxace_translations_tsv(root: &Path) -> AppResult<()> {
+    let payload = build_live_translation_payload(root);
+    let mut out = String::new();
+    if let Some(map) = payload.get("map").and_then(Value::as_object) {
+        for (src, dst) in map {
+            let Some(dst) = dst.as_str() else {
+                continue;
+            };
+            out.push_str(&escape_tsv_field(src));
+            out.push('\t');
+            out.push_str(&escape_tsv_field(dst));
+            out.push('\n');
+        }
+    }
+    write_atomic(
+        &root
+            .join(".saku")
+            .join("cheat_ipc")
+            .join("translations.tsv"),
+        out.as_bytes(),
+    )
+}
+
+/// VX Ace 文件 IPC 守护线程：轮询 `.saku/cheat_ipc/state.json` 并把 `pending_commands`
+/// 原子写入 `.saku/cheat_ipc/cmd.json` 供游戏内 Ruby 脚本消费。
+fn run_vxace_file_ipc_loop(inner: Arc<Mutex<BridgeInner>>) {
+    let mut last_state: Option<(PathBuf, std::time::SystemTime, u64)> = None;
+    let mut cmd_seq: u64 = 0;
+    loop {
+        let active_root = match inner.lock() {
+            Ok(guard) if guard.engine == "vxace" => guard.game_root.clone(),
+            _ => None,
+        };
+        let Some(root) = active_root else {
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
+        };
+
+        let ipc_dir = root.join(".saku").join("cheat_ipc");
+        let state_path = ipc_dir.join("state.json");
+        if let Ok(meta) = fs::metadata(&state_path) {
+            let fingerprint = (
+                state_path.clone(),
+                meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                meta.len(),
+            );
+            if last_state.as_ref() != Some(&fingerprint) {
+                if let Ok(bytes) = fs::read(&state_path) {
+                    if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) {
+                        apply_poll_state(&parsed, &inner);
+                        last_state = Some(fingerprint);
+                    }
+                }
+            }
+        } else {
+            last_state = None;
+        }
+
+        let commands = drain_pending_commands(&inner);
+        if !commands.is_empty() {
+            let needs_translations = commands.iter().any(|cmd| {
+                cmd.get("type").and_then(Value::as_str) == Some("reloadTranslations")
+            });
+            if needs_translations {
+                let _ = write_vxace_translations_tsv(&root);
+            }
+            cmd_seq = cmd_seq.wrapping_add(1);
+            let payload = json!({ "seq": cmd_seq, "commands": commands });
+            if let Ok(bytes) = serde_json::to_vec(&payload) {
+                let _ = write_atomic(&ipc_dir.join("cmd.json"), &bytes);
+            }
+        }
+
+        std::thread::sleep(Duration::from_millis(120));
+    }
 }
 
 fn extract_query_param<'a>(path: &'a str, key: &str) -> Option<&'a str> {
@@ -710,6 +826,8 @@ pub fn detect_save_dir(root: &Path) -> Option<PathBuf> {
         Some(mv_save)
     } else if root.join("www").is_dir() {
         Some(mv_save)
+    } else if crate::rgss3::is_vxace_root(root) {
+        Some(root.to_path_buf())
     } else {
         Some(mz_save)
     }
@@ -731,15 +849,23 @@ pub fn backup_saves(root: &Path) -> AppResult<CheatBackupResult> {
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     let dst_dir = save_backup_root(root).join(format!("backup-{stamp}"));
     fs::create_dir_all(&dst_dir)?;
+    let root_as_save_dir = save_dir == root;
     let mut count = 0usize;
     for entry in fs::read_dir(&save_dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path.is_file() {
-            let name = entry.file_name();
-            fs::copy(&path, dst_dir.join(name))?;
-            count += 1;
+        if !path.is_file() {
+            continue;
         }
+        let name = entry.file_name();
+        if root_as_save_dir {
+            let lower = name.to_string_lossy().to_ascii_lowercase();
+            if !lower.starts_with("save") || !lower.ends_with(".rvdata2") {
+                continue;
+            }
+        }
+        fs::copy(&path, dst_dir.join(name))?;
+        count += 1;
     }
     if count == 0 {
         let _ = fs::remove_dir_all(&dst_dir);
@@ -758,17 +884,17 @@ pub fn close_overlay_window(app: &AppHandle) {
 }
 
 // ---------------------------------------------------------------------------
-// RPG Maker MV/MZ plugins.js Injection & Byte-Exact Restore
+// RPG Maker MV/MZ plugins.js + VX Ace Game.ini Injection & Byte-Exact Restore
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct JsEngineInfo {
+struct CheatEngineInfo {
     engine: &'static str,
     js_dir_rel: &'static str,
     js_dir: PathBuf,
 }
 
-fn detect_rpgm_js(root: &Path) -> Option<JsEngineInfo> {
+fn detect_rpgm_js(root: &Path) -> Option<CheatEngineInfo> {
     let mz_js = root.join("js");
     let mv_js = root.join("www").join("js");
     let mz_plugins = mz_js.join("plugins.js").is_file();
@@ -777,28 +903,34 @@ fn detect_rpgm_js(root: &Path) -> Option<JsEngineInfo> {
     let mv_marker = mv_js.join("rpg_core.js").is_file();
 
     if mz_plugins && mz_marker {
-        Some(JsEngineInfo {
+        Some(CheatEngineInfo {
             engine: "mz",
             js_dir_rel: "js",
             js_dir: mz_js,
         })
     } else if mv_plugins && mv_marker {
-        Some(JsEngineInfo {
+        Some(CheatEngineInfo {
             engine: "mv",
             js_dir_rel: "www/js",
             js_dir: mv_js,
         })
     } else if mz_plugins {
-        Some(JsEngineInfo {
+        Some(CheatEngineInfo {
             engine: "mz",
             js_dir_rel: "js",
             js_dir: mz_js,
         })
     } else if mv_plugins {
-        Some(JsEngineInfo {
+        Some(CheatEngineInfo {
             engine: "mv",
             js_dir_rel: "www/js",
             js_dir: mv_js,
+        })
+    } else if crate::rgss3::is_vxace_root(root) && root.join("Game.ini").is_file() {
+        Some(CheatEngineInfo {
+            engine: "vxace",
+            js_dir_rel: "Data",
+            js_dir: root.join("Data"),
         })
     } else {
         None
@@ -807,6 +939,139 @@ fn detect_rpgm_js(root: &Path) -> Option<JsEngineInfo> {
 
 fn backup_plugins_path(root: &Path) -> PathBuf {
     root.join(".saku").join("cheat_backup").join("plugins.js")
+}
+
+fn backup_game_ini_path(root: &Path) -> PathBuf {
+    root.join(".saku").join("cheat_backup").join("Game.ini")
+}
+
+fn vxace_scripts_path(root: &Path) -> PathBuf {
+    root.join(".saku").join("SakuScripts.rvdata2")
+}
+
+fn vxace_ipc_dir(root: &Path) -> PathBuf {
+    root.join(".saku").join("cheat_ipc")
+}
+
+struct IniLine {
+    start: usize,
+    content_end: usize,
+    end: usize,
+}
+
+fn ini_lines(raw: &[u8]) -> Vec<IniLine> {
+    let mut lines = Vec::new();
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let start = offset;
+        let mut line_end = offset;
+        while line_end < raw.len() && raw[line_end] != b'\n' {
+            line_end += 1;
+        }
+        let mut content_end = line_end;
+        if content_end > start && raw[content_end - 1] == b'\r' {
+            content_end -= 1;
+        }
+        let end = if line_end < raw.len() {
+            line_end + 1
+        } else {
+            line_end
+        };
+        lines.push(IniLine {
+            start,
+            content_end,
+            end,
+        });
+        offset = end;
+    }
+    lines
+}
+
+fn ini_line_content<'a>(raw: &'a [u8], line: &IniLine) -> &'a [u8] {
+    let content = &raw[line.start..line.content_end];
+    if line.start == 0 && content.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        &content[3..]
+    } else {
+        content
+    }
+}
+
+fn trim_ascii(bytes: &[u8]) -> &[u8] {
+    let mut start = 0usize;
+    let mut end = bytes.len();
+    while start < end && bytes[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    &bytes[start..end]
+}
+
+/// 纯字节级改写 `Game.ini`：只替换（忽略大小写）以 `scripts=` 开头的行，完整保留其它行原始字节
+/// （例如 Shift-JIS 编码的 `Title=`）与行尾；若不存在 `Scripts=` 行，则在 `[Game]` 段末尾或文件末尾追加。
+fn rewrite_game_ini_scripts(raw: &[u8], new_scripts: &str) -> Vec<u8> {
+    let lines = ini_lines(raw);
+    let mut out = Vec::with_capacity(raw.len() + new_scripts.len() + 32);
+    let mut replaced = false;
+    for line in &lines {
+        let content = ini_line_content(raw, line);
+        if content.len() >= 8 && content[..8].eq_ignore_ascii_case(b"scripts=") {
+            if line.start == 0 && raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                out.extend_from_slice(&raw[..3]);
+            }
+            out.extend_from_slice(b"Scripts=");
+            out.extend_from_slice(new_scripts.as_bytes());
+            out.extend_from_slice(&raw[line.content_end..line.end]);
+            replaced = true;
+        } else {
+            out.extend_from_slice(&raw[line.start..line.end]);
+        }
+    }
+    if replaced {
+        return out;
+    }
+
+    let eol: &[u8] = if raw.windows(2).any(|w| w == b"\r\n") {
+        b"\r\n"
+    } else {
+        b"\n"
+    };
+    let mut insert_at = raw.len();
+    let mut in_game_section = false;
+    for line in &lines {
+        let trimmed = trim_ascii(ini_line_content(raw, line));
+        let is_section = trimmed.len() >= 2 && trimmed[0] == b'[' && trimmed[trimmed.len() - 1] == b']';
+        if is_section {
+            if in_game_section {
+                insert_at = line.start;
+                break;
+            }
+            if trimmed.eq_ignore_ascii_case(b"[Game]") {
+                in_game_section = true;
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(raw.len() + new_scripts.len() + 32);
+    out.extend_from_slice(&raw[..insert_at]);
+    if insert_at > 0 && raw[insert_at - 1] != b'\n' {
+        out.extend_from_slice(eol);
+    }
+    out.extend_from_slice(b"Scripts=");
+    out.extend_from_slice(new_scripts.as_bytes());
+    out.extend_from_slice(eol);
+    out.extend_from_slice(&raw[insert_at..]);
+    out
+}
+
+fn game_ini_points_to_saku(raw: &[u8]) -> bool {
+    ini_lines(raw).iter().any(|line| {
+        let content = ini_line_content(raw, line);
+        content.len() >= 8
+            && content[..8].eq_ignore_ascii_case(b"scripts=")
+            && trim_ascii(&content[8..]).eq_ignore_ascii_case(VXACE_SCRIPTS_INI_VALUE.as_bytes())
+    })
 }
 
 pub fn load_config(db: &Db) -> AppResult<CheatConfig> {
@@ -829,6 +1094,9 @@ pub fn save_config(db: &Db, mut cfg: CheatConfig) -> AppResult<CheatConfig> {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> AppResult<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
     let tmp = path.with_extension("saku_cheat_tmp");
     fs::write(&tmp, bytes)?;
     if let Err(err) = fs::rename(&tmp, path) {
@@ -888,7 +1156,7 @@ fn has_cheat_entry(items: &[Value]) -> bool {
 
 fn inject_plugin_files(
     root: &Path,
-    engine: &JsEngineInfo,
+    engine: &CheatEngineInfo,
     cfg: &CheatConfig,
     bridge_port: u16,
     session_token: &str,
@@ -928,8 +1196,47 @@ fn inject_plugin_files(
     Ok(())
 }
 
-/// 启动游戏前自动调用：若目标游戏是 RPG Maker MV/MZ 且已开启「启动自动弹出修改器」，
-/// 自动启动本地桥接服务、静默注入零 UI 桥接插件，并弹出 SakuGame 独立置顶修改器窗口。
+/// 将 `SakuCheat` Ruby 脚本注入 `.saku/SakuScripts.rvdata2`，把 `Game.ini` 的 `Scripts=`
+/// 指向它（字节级保留其它行），并准备文件 IPC 目录与初始译文。
+fn inject_vxace_files(root: &Path, cfg: &CheatConfig, session_token: &str) -> AppResult<()> {
+    let game_ini = root.join("Game.ini");
+    let orig_bytes = fs::read(&game_ini)?;
+
+    let backup = backup_game_ini_path(root);
+    if !backup.is_file() && !game_ini_points_to_saku(&orig_bytes) {
+        write_atomic(&backup, &orig_bytes)?;
+    }
+
+    let rendered_rb = SAKU_CHEAT_RB
+        .replace("__SAKU_TOKEN__", session_token)
+        .replace(
+            "__SAKU_CTRL_SPEEDUP__",
+            if cfg.ctrl_speedup { "true" } else { "false" },
+        )
+        .replace("__SAKU_SPEED_RATE__", &cfg.speed_rate.to_string());
+    let scripts_bytes = crate::rgss3::build_injected_scripts_rvdata2(
+        root,
+        &[(VXACE_SAKU_SCRIPT_ID, VXACE_SAKU_SCRIPT_NAME, &rendered_rb)],
+    )?;
+    write_atomic(&vxace_scripts_path(root), &scripts_bytes)?;
+
+    let rewritten = rewrite_game_ini_scripts(&orig_bytes, VXACE_SCRIPTS_INI_VALUE);
+    write_atomic(&game_ini, &rewritten)?;
+
+    let ipc_dir = vxace_ipc_dir(root);
+    fs::create_dir_all(&ipc_dir)?;
+    for name in ["state.json", "cmd.json"] {
+        let path = ipc_dir.join(name);
+        if path.is_file() {
+            fs::remove_file(&path)?;
+        }
+    }
+    write_vxace_translations_tsv(root)?;
+    Ok(())
+}
+
+/// 启动游戏前自动调用：若目标游戏是 RPG Maker MV/MZ/VX Ace 且已开启「启动自动弹出修改器」，
+/// 自动启动本地桥接服务、静默注入零 UI 桥接脚本，并弹出 SakuGame 独立置顶修改器窗口。
 pub fn prepare_for_launch(
     app: &AppHandle,
     db: &Db,
@@ -951,7 +1258,12 @@ pub fn prepare_for_launch(
         crate::logger::warn("cheat", "启动本地修改器桥接服务失败，跳过自动弹出");
         return;
     };
-    if let Err(err) = inject_plugin_files(root, &engine, &cfg, port, &token) {
+    let inject_result = if engine.engine == "vxace" {
+        inject_vxace_files(root, &cfg, &token)
+    } else {
+        inject_plugin_files(root, &engine, &cfg, port, &token)
+    };
+    if let Err(err) = inject_result {
         crate::logger::warn(
             "cheat",
             &format!("自动注入桥接插件失败 game_id={game_id}: {err}"),
@@ -990,6 +1302,22 @@ pub fn status(db: &Db, root: &Path) -> AppResult<CheatStatus> {
         });
     };
 
+    if engine.engine == "vxace" {
+        let scripts_installed = vxace_scripts_path(root).is_file();
+        let ini_points_to_saku = fs::read(root.join("Game.ini"))
+            .map(|bytes| game_ini_points_to_saku(&bytes))
+            .unwrap_or(false);
+        return Ok(CheatStatus {
+            supported: true,
+            engine: engine.engine.to_string(),
+            js_dir: engine.js_dir_rel.to_string(),
+            installed: scripts_installed && ini_points_to_saku,
+            has_backup: backup_game_ini_path(root).is_file(),
+            plugin_version: PLUGIN_VERSION.to_string(),
+            config: default_cfg,
+        });
+    }
+
     let plugin_file = engine.js_dir.join("plugins").join(format!("{PLUGIN_NAME}.js"));
     let plugins_js = engine.js_dir.join("plugins.js");
     let mut registered = false;
@@ -1013,17 +1341,46 @@ pub fn status(db: &Db, root: &Path) -> AppResult<CheatStatus> {
 pub fn install(db: &Db, bridge: &CheatBridge, root: &Path, config: CheatConfig) -> AppResult<CheatStatus> {
     let cfg = save_config(db, config)?;
     let engine = detect_rpgm_js(root).ok_or_else(|| {
-        AppError::InvalidInput("当前游戏引擎暂不支持实时修改器（目前支持 RPG Maker MV / MZ）".into())
+        AppError::InvalidInput("当前游戏引擎暂不支持实时修改器（目前支持 RPG Maker MV / MZ / VX Ace）".into())
     })?;
     let (port, token) = bridge.ensure_started()?;
-    inject_plugin_files(root, &engine, &cfg, port, &token)?;
+    if engine.engine == "vxace" {
+        inject_vxace_files(root, &cfg, &token)?;
+    } else {
+        inject_plugin_files(root, &engine, &cfg, port, &token)?;
+    }
     status(db, root)
 }
 
 pub fn uninstall(db: &Db, root: &Path) -> AppResult<CheatStatus> {
     let engine = detect_rpgm_js(root).ok_or_else(|| {
-        AppError::InvalidInput("当前游戏引擎不支持修改器卸载（仅支持 RPG Maker MV / MZ）".into())
+        AppError::InvalidInput(
+            "当前游戏引擎不支持修改器卸载（仅支持 RPG Maker MV / MZ / VX Ace）".into(),
+        )
     })?;
+
+    if engine.engine == "vxace" {
+        let scripts_path = vxace_scripts_path(root);
+        if scripts_path.is_file() {
+            fs::remove_file(&scripts_path)?;
+        }
+        let ipc_dir = vxace_ipc_dir(root);
+        if ipc_dir.is_dir() {
+            fs::remove_dir_all(&ipc_dir)?;
+        }
+        let game_ini = root.join("Game.ini");
+        let backup = backup_game_ini_path(root);
+        if backup.is_file() {
+            let orig_bytes = fs::read(&backup)?;
+            write_atomic(&game_ini, &orig_bytes)?;
+            let _ = fs::remove_file(&backup);
+        } else if game_ini.is_file() {
+            let bytes = fs::read(&game_ini)?;
+            let restored = rewrite_game_ini_scripts(&bytes, VXACE_DEFAULT_SCRIPTS_INI_VALUE);
+            write_atomic(&game_ini, &restored)?;
+        }
+        return status(db, root);
+    }
 
     let plugin_file = engine.js_dir.join("plugins").join(format!("{PLUGIN_NAME}.js"));
     if plugin_file.is_file() {
@@ -1054,6 +1411,7 @@ pub fn uninstall(db: &Db, root: &Path) -> AppResult<CheatStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rgss3::{MarshalDoc, MarshalObj, MarshalValue};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_root(name: &str) -> PathBuf {
@@ -1188,6 +1546,163 @@ mod tests {
         let bak_path = PathBuf::from(&res.backup_dir);
         assert!(bak_path.join("file1.rmmzsave").is_file());
         assert_eq!(fs::read(bak_path.join("file1.rmmzsave")).unwrap(), b"save-data-1");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn minimal_scripts_rvdata2() -> Vec<u8> {
+        let mut doc = MarshalDoc {
+            symbols: Vec::new(),
+            objects: Vec::new(),
+            root: MarshalValue::Nil,
+        };
+        let name_id = doc.objects.len();
+        doc.objects.push(MarshalObj::String {
+            bytes: b"Main".to_vec(),
+            ivars: Vec::new(),
+        });
+        let code_id = doc.objects.len();
+        doc.objects.push(MarshalObj::String {
+            bytes: b"Main".to_vec(),
+            ivars: Vec::new(),
+        });
+        let item_id = doc.objects.len();
+        doc.objects.push(MarshalObj::Array {
+            items: vec![
+                MarshalValue::Fixnum(1),
+                MarshalValue::ObjRef(name_id),
+                MarshalValue::ObjRef(code_id),
+            ],
+            ivars: Vec::new(),
+        });
+        let root_id = doc.objects.len();
+        doc.objects.push(MarshalObj::Array {
+            items: vec![MarshalValue::ObjRef(item_id)],
+            ivars: Vec::new(),
+        });
+        doc.root = MarshalValue::ObjRef(root_id);
+        doc.serialize().unwrap()
+    }
+
+    fn script_id_name_pairs(doc: &MarshalDoc) -> Vec<(i32, String)> {
+        let MarshalValue::ObjRef(root_id) = doc.root else {
+            return Vec::new();
+        };
+        let MarshalObj::Array { items, .. } = &doc.objects[root_id] else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            .filter_map(|item| {
+                let MarshalValue::ObjRef(item_id) = item else {
+                    return None;
+                };
+                let MarshalObj::Array { items, .. } = &doc.objects[*item_id] else {
+                    return None;
+                };
+                let id = match items.first() {
+                    Some(MarshalValue::Fixnum(id)) => *id,
+                    _ => -1,
+                };
+                let name = match items.get(1) {
+                    Some(MarshalValue::ObjRef(name_id)) => match &doc.objects[*name_id] {
+                        MarshalObj::String { bytes, .. } => {
+                            String::from_utf8_lossy(bytes).to_string()
+                        }
+                        _ => String::new(),
+                    },
+                    _ => String::new(),
+                };
+                Some((id, name))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn vxace_injects_game_ini_preserving_shift_jis_and_restores_byte_exact() {
+        let root = temp_root("vxace-ini");
+        let db = Db::open(&root.join("test.db")).unwrap();
+        let data_dir = root.join("Data");
+        fs::create_dir_all(&data_dir).unwrap();
+        // Shift-JIS 编码的日文 Title=（0x83 0x52 ...），必须逐字节保留。
+        let original_ini = b"[Game]\r\nTitle=\x83\x52\x83\x50\x83\x63\x83\x42\x81\x5b\x83\x8bVX Ace\r\nScripts=Data\\Scripts.rvdata2\r\nRTP=RPGVXAce\r\n".to_vec();
+        fs::write(root.join("Game.ini"), &original_ini).unwrap();
+        fs::write(data_dir.join("System.rvdata2"), b"dummy").unwrap();
+        fs::write(data_dir.join("Scripts.rvdata2"), minimal_scripts_rvdata2()).unwrap();
+        fs::create_dir_all(root.join(".saku").join("translations")).unwrap();
+        fs::write(
+            root.join(".saku").join("translations").join("zh-CN.json"),
+            br#"{"entries":[{"source":"a\tb","target":"x\\y"}]}"#,
+        )
+        .unwrap();
+
+        let cfg = CheatConfig {
+            ctrl_speedup: true,
+            speed_rate: 5,
+            ..CheatConfig::default()
+        };
+        inject_vxace_files(&root, &cfg, "token-abc").unwrap();
+
+        let backup = backup_game_ini_path(&root);
+        assert_eq!(fs::read(&backup).unwrap(), original_ini);
+        let injected_ini = fs::read(root.join("Game.ini")).unwrap();
+        assert!(injected_ini
+            .windows(b"Title=\x83\x52\x83\x50\x83\x63\x83\x42\x81\x5b\x83\x8bVX Ace".len())
+            .any(|w| w == b"Title=\x83\x52\x83\x50\x83\x63\x83\x42\x81\x5b\x83\x8bVX Ace"));
+        assert!(injected_ini
+            .windows(b"Scripts=.saku\\SakuScripts.rvdata2\r\n".len())
+            .any(|w| w == b"Scripts=.saku\\SakuScripts.rvdata2\r\n"));
+
+        let scripts = fs::read(vxace_scripts_path(&root)).unwrap();
+        let doc = MarshalDoc::parse(&scripts).unwrap();
+        assert_eq!(
+            script_id_name_pairs(&doc),
+            vec![
+                (VXACE_SAKU_SCRIPT_ID, VXACE_SAKU_SCRIPT_NAME.to_string()),
+                (1, "Main".to_string()),
+            ]
+        );
+
+        let ipc_dir = vxace_ipc_dir(&root);
+        assert!(!ipc_dir.join("state.json").exists());
+        assert!(!ipc_dir.join("cmd.json").exists());
+        assert_eq!(
+            fs::read(ipc_dir.join("translations.tsv")).unwrap(),
+            b"a\\tb\tx\\\\y\n".to_vec()
+        );
+
+        let st = uninstall(&db, &root).unwrap();
+        assert!(!st.installed);
+        assert!(!st.has_backup);
+        assert_eq!(st.engine, "vxace");
+        assert_eq!(fs::read(root.join("Game.ini")).unwrap(), original_ini);
+        assert!(!backup.exists());
+        assert!(!vxace_scripts_path(&root).exists());
+        assert!(!ipc_dir.exists());
+
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vxace_backs_up_only_save_rvdata2_files() {
+        let root = temp_root("vxace-save");
+        fs::create_dir_all(root.join("Data")).unwrap();
+        fs::write(root.join("Data").join("System.rvdata2"), b"dummy").unwrap();
+        fs::write(root.join("Save01.rvdata2"), b"save-1").unwrap();
+        fs::write(root.join("save99.RVDATA2"), b"save-2").unwrap();
+        fs::write(root.join("other.rvdata2"), b"other").unwrap();
+        fs::write(root.join("Game.exe"), b"exe").unwrap();
+        fs::write(root.join("Game.rgss3a"), b"archive").unwrap();
+
+        let res = backup_saves(&root).unwrap();
+        assert_eq!(res.file_count, 2);
+        let bak = PathBuf::from(&res.backup_dir);
+        assert!(bak.join("Save01.rvdata2").is_file());
+        assert!(bak.join("save99.RVDATA2").is_file());
+        assert!(!bak.join("Game.exe").exists());
+        assert!(!bak.join("Game.rgss3a").exists());
+        assert!(!bak.join("other.rvdata2").exists());
 
         let _ = fs::remove_dir_all(&root);
     }

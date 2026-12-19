@@ -1778,9 +1778,14 @@ fn script_entry_name(doc: &MarshalDoc, item: &MarshalValue) -> Option<String> {
     doc.string_value(items.get(1)?)
 }
 
-/// 将 `SakuFontFix` 脚本幂等写入 `Scripts.rvdata2` 的根数组：
+/// 将 `(id, name, ruby)` 脚本幂等写入 `Scripts.rvdata2` 的根数组：
 /// 若已存在同名项则原地更新；否则插在最后一个 `"Main"` 之前（找不到则追加到末尾）。
-fn inject_font_fix(doc: &mut MarshalDoc) -> Result<(), String> {
+fn upsert_script(
+    doc: &mut MarshalDoc,
+    id: i32,
+    name: &str,
+    ruby: &str,
+) -> Result<(), String> {
     let root_id = match doc.root {
         MarshalValue::ObjRef(id) => id,
         _ => return Err("Scripts.rvdata2 根节点不是数组".to_string()),
@@ -1797,22 +1802,22 @@ fn inject_font_fix(doc: &mut MarshalDoc) -> Result<(), String> {
             Some(MarshalObj::Array { items, .. }) => items[index].clone(),
             _ => return Err("Scripts.rvdata2 根节点不是数组".to_string()),
         };
-        let Some(name) = script_entry_name(doc, &item) else {
+        let Some(entry_name) = script_entry_name(doc, &item) else {
             continue;
         };
-        if name == SAKU_FONT_FIX_NAME {
+        if entry_name == name {
             existing = Some(index);
         }
-        if name == "Main" {
+        if entry_name == "Main" {
             last_main = Some(index);
         }
     }
 
-    let compressed = compress_ruby(SAKU_FONT_FIX_RUBY)?;
+    let compressed = compress_ruby(ruby)?;
     let sym_e = doc.ensure_symbol("E");
     let name_id = doc.objects.len();
     doc.objects.push(MarshalObj::String {
-        bytes: SAKU_FONT_FIX_NAME.as_bytes().to_vec(),
+        bytes: name.as_bytes().to_vec(),
         ivars: vec![(sym_e, MarshalValue::True)],
     });
     let zlib_id = doc.objects.len();
@@ -1823,7 +1828,7 @@ fn inject_font_fix(doc: &mut MarshalDoc) -> Result<(), String> {
     let new_item_id = doc.objects.len();
     doc.objects.push(MarshalObj::Array {
         items: vec![
-            MarshalValue::Fixnum(SAKU_FONT_FIX_ID),
+            MarshalValue::Fixnum(id),
             MarshalValue::ObjRef(name_id),
             MarshalValue::ObjRef(zlib_id),
         ],
@@ -1834,7 +1839,7 @@ fn inject_font_fix(doc: &mut MarshalDoc) -> Result<(), String> {
         let item_id = match doc.objects.get(root_id) {
             Some(MarshalObj::Array { items, .. }) => match items.get(index) {
                 Some(MarshalValue::ObjRef(id)) => *id,
-                _ => return Err("SakuFontFix 脚本项格式异常".to_string()),
+                _ => return Err(format!("{name} 脚本项格式异常")),
             },
             _ => return Err("Scripts.rvdata2 根节点不是数组".to_string()),
         };
@@ -1843,11 +1848,11 @@ fn inject_font_fix(doc: &mut MarshalDoc) -> Result<(), String> {
                 if items.len() < 3 {
                     items.resize(3, MarshalValue::Nil);
                 }
-                items[0] = MarshalValue::Fixnum(SAKU_FONT_FIX_ID);
+                items[0] = MarshalValue::Fixnum(id);
                 items[1] = MarshalValue::ObjRef(name_id);
                 items[2] = MarshalValue::ObjRef(zlib_id);
             }
-            _ => return Err("SakuFontFix 脚本项不是数组".to_string()),
+            _ => return Err(format!("{name} 脚本项不是数组")),
         }
         return Ok(());
     }
@@ -1861,6 +1866,11 @@ fn inject_font_fix(doc: &mut MarshalDoc) -> Result<(), String> {
         _ => return Err("Scripts.rvdata2 根节点不是数组".to_string()),
     }
     Ok(())
+}
+
+/// 将 `SakuFontFix` 脚本幂等写入 `Scripts.rvdata2` 的根数组。
+fn inject_font_fix(doc: &mut MarshalDoc) -> Result<(), String> {
+    upsert_script(doc, SAKU_FONT_FIX_ID, SAKU_FONT_FIX_NAME, SAKU_FONT_FIX_RUBY)
 }
 
 fn build_font_fix_scripts(
@@ -1902,6 +1912,36 @@ fn build_font_fix_scripts(
         .serialize()
         .map_err(|e| AppError::Internal(format!("序列化 {SCRIPTS_FILE} 失败：{e}")))?;
     Ok(Some(bytes))
+}
+
+/// 从散装 `Data/Scripts.rvdata2` 或加密包 `Game.rgss3a` 读取原始脚本包，
+/// 将 `extra_scripts`（每项 `(id, name, ruby_source)`）幂等注入/更新到最后一个 `Main` 之前（无 `Main` 则末尾），
+/// 返回序列化后的 `.rvdata2` 字节（绝不修改原文件）。
+pub fn build_injected_scripts_rvdata2(
+    root: &Path,
+    extra_scripts: &[(i32, &str, &str)],
+) -> AppResult<Vec<u8>> {
+    let loose = root.join("Data").join(SCRIPTS_FILE);
+    let base = if loose.is_file() {
+        fs::read(&loose)?
+    } else if let Some(bytes) =
+        open_archive(root).and_then(|archive| archive.read_data_file(SCRIPTS_FILE))
+    {
+        bytes
+    } else {
+        return Err(AppError::InvalidInput(format!(
+            "未找到 VX Ace 脚本数据：Data/{SCRIPTS_FILE} 与 Game.rgss3a 均不可用"
+        )));
+    };
+    let mut doc = MarshalDoc::parse(&base).map_err(|e| {
+        AppError::InvalidInput(format!("无法解析 VX Ace 脚本文件 {SCRIPTS_FILE}：{e}"))
+    })?;
+    for (id, name, ruby) in extra_scripts {
+        upsert_script(&mut doc, *id, name, ruby)
+            .map_err(|e| AppError::InvalidInput(format!("注入 {name} 脚本失败：{e}")))?;
+    }
+    doc.serialize()
+        .map_err(|e| AppError::Internal(format!("序列化 {SCRIPTS_FILE} 失败：{e}")))
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> AppResult<()> {
