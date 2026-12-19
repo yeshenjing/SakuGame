@@ -1099,6 +1099,8 @@ export interface LiveCheatSnapshot {
   actors: LiveCheatActor[];
   locks: LiveCheatLocks;
   toggles: LiveCheatToggles;
+  trans_enabled: boolean;
+  trans_count: number;
   query_result: {
     req_id: number;
     kind: "items" | "flags" | "maps" | "minimap" | "eventDetail" | "commonEvents" | "eventInfo" | "evalResult";

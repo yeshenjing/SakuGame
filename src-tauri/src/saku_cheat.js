@@ -76,6 +76,125 @@
   var pendingQueryResult = null;
   var pendingToast = null;
 
+  // Live Hot-Reload Runtime Translation Dictionary (MTool-style, zero game restart)
+  var transEnabled = true;
+  var transDict = {};
+  var transTrimDict = {};
+  var transCount = 0;
+  var transBusy = false;
+
+  function trLine(str) {
+    if (!str || typeof str !== "string") return str;
+    if (Object.prototype.hasOwnProperty.call(transDict, str)) {
+      return transDict[str];
+    }
+    var trimmed = str.trim();
+    if (trimmed && Object.prototype.hasOwnProperty.call(transTrimDict, trimmed)) {
+      var idx = str.indexOf(trimmed);
+      var lead = idx > 0 ? str.slice(0, idx) : "";
+      var tail = str.slice(idx + trimmed.length);
+      return lead + transTrimDict[trimmed] + tail;
+    }
+    return str;
+  }
+
+  function trText(text) {
+    if (!transEnabled || transCount === 0 || typeof text !== "string" || !text) {
+      return text;
+    }
+    if (Object.prototype.hasOwnProperty.call(transDict, text)) {
+      return transDict[text];
+    }
+    var trimmed = text.trim();
+    if (trimmed && Object.prototype.hasOwnProperty.call(transTrimDict, trimmed)) {
+      var idx = text.indexOf(trimmed);
+      var lead = idx > 0 ? text.slice(0, idx) : "";
+      var tail = text.slice(idx + trimmed.length);
+      return lead + transTrimDict[trimmed] + tail;
+    }
+    if (text.indexOf("\n") !== -1) {
+      var parts = text.split("\n");
+      var changed = false;
+      for (var i = 0; i < parts.length; i++) {
+        var r = trLine(parts[i]);
+        if (r !== parts[i]) {
+          parts[i] = r;
+          changed = true;
+        }
+      }
+      if (changed) return parts.join("\n");
+    }
+    return text;
+  }
+
+  function refreshLiveUi() {
+    try {
+      if (window.SceneManager && SceneManager._scene && SceneManager._scene._windowLayer) {
+        var list = SceneManager._scene._windowLayer.children || [];
+        for (var i = 0; i < list.length; i++) {
+          var w = list[i];
+          if (w && typeof w.refresh === "function") {
+            try { w.refresh(); } catch (_) {}
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  function fetchLiveTranslations(silent) {
+    if (!params.bridgePort || transBusy) return;
+    transBusy = true;
+    try {
+      var xhr = new XMLHttpRequest();
+      var url =
+        "http://127.0.0.1:" +
+        params.bridgePort +
+        "/translations?token=" +
+        encodeURIComponent(params.sessionToken || "");
+      xhr.open("GET", url, true);
+      xhr.timeout = 8000;
+      xhr.onreadystatechange = function () {
+        if (xhr.readyState !== 4) return;
+        transBusy = false;
+        if (xhr.status === 200 && xhr.responseText) {
+          try {
+            var data = JSON.parse(xhr.responseText);
+            if (data && data.ok && data.map && typeof data.map === "object") {
+              var nextDict = data.map;
+              var nextTrim = {};
+              var keys = Object.keys(nextDict);
+              for (var i = 0; i < keys.length; i++) {
+                var k = keys[i];
+                var v = nextDict[k];
+                var tk = k.trim();
+                if (tk && !Object.prototype.hasOwnProperty.call(nextTrim, tk)) {
+                  nextTrim[tk] = typeof v === "string" ? v.trim() : String(v);
+                }
+              }
+              transDict = nextDict;
+              transTrimDict = nextTrim;
+              transCount = keys.length;
+              if (transCount > 0) {
+                refreshLiveUi();
+              }
+              if (!silent) {
+                pendingToast =
+                  transCount > 0
+                    ? "已热载入 " + transCount + " 条实时译文（无需重启游戏）"
+                    : "暂无可载入的已翻译文本";
+              }
+            }
+          } catch (_) {}
+        }
+      };
+      xhr.onerror = function () { transBusy = false; };
+      xhr.ontimeout = function () { transBusy = false; };
+      xhr.send();
+    } catch (_) {
+      transBusy = false;
+    }
+  }
+
   function getActiveSpeed() {
     var r = Math.max(1, Math.min(20, Math.round(state.speedRate || 1)));
     if (state.alwaysSpeed) return r;
@@ -423,6 +542,75 @@
         return Math.max(10, Math.min(48, base + off));
       };
     }
+
+    // 12. Live Runtime Translation Hooks (MV & MZ, zero restart, toggleable live)
+    if (window.Game_Message) {
+      if (Game_Message.prototype.add) {
+        var origMsgAdd = Game_Message.prototype.add;
+        Game_Message.prototype.add = function (text) {
+          return origMsgAdd.call(this, trText(text));
+        };
+      }
+      if (Game_Message.prototype.setSpeakerName) {
+        var origSpeaker = Game_Message.prototype.setSpeakerName;
+        Game_Message.prototype.setSpeakerName = function (speakerName) {
+          return origSpeaker.call(this, trText(speakerName));
+        };
+      }
+      if (Game_Message.prototype.setChoices) {
+        var origChoices = Game_Message.prototype.setChoices;
+        Game_Message.prototype.setChoices = function (choices, defaultType, cancelType) {
+          if (transEnabled && transCount > 0 && Array.isArray(choices)) {
+            var mapped = [];
+            for (var ci = 0; ci < choices.length; ci++) {
+              mapped.push(trText(choices[ci]));
+            }
+            choices = mapped;
+          }
+          return origChoices.call(this, choices, defaultType, cancelType);
+        };
+      }
+    }
+
+    if (window.Window_Base) {
+      if (Window_Base.prototype.drawText) {
+        var origWinDrawText = Window_Base.prototype.drawText;
+        Window_Base.prototype.drawText = function (text, x, y, maxWidth, align) {
+          if (typeof text === "string") text = trText(text);
+          return origWinDrawText.call(this, text, x, y, maxWidth, align);
+        };
+      }
+      if (Window_Base.prototype.drawTextEx) {
+        var origWinDrawTextEx = Window_Base.prototype.drawTextEx;
+        Window_Base.prototype.drawTextEx = function (text, x, y, width) {
+          if (typeof text === "string") text = trText(text);
+          return origWinDrawTextEx.call(this, text, x, y, width);
+        };
+      }
+      if (Window_Base.prototype.textWidth) {
+        var origWinTextWidth = Window_Base.prototype.textWidth;
+        Window_Base.prototype.textWidth = function (text) {
+          if (typeof text === "string") text = trText(text);
+          return origWinTextWidth.call(this, text);
+        };
+      }
+    }
+
+    if (window.Window_BattleLog && Window_BattleLog.prototype.addText) {
+      var origBattleLogAdd = Window_BattleLog.prototype.addText;
+      Window_BattleLog.prototype.addText = function (text) {
+        if (typeof text === "string") text = trText(text);
+        return origBattleLogAdd.call(this, text);
+      };
+    }
+
+    if (window.Bitmap && Bitmap.prototype.drawText) {
+      var origBmpDrawText = Bitmap.prototype.drawText;
+      Bitmap.prototype.drawText = function (text, x, y, maxWidth, lineHeight, align) {
+        if (typeof text === "string") text = trText(text);
+        return origBmpDrawText.call(this, text, x, y, maxWidth, lineHeight, align);
+      };
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -509,6 +697,8 @@
       scene_name: currentSceneName(),
       actors: actors,
       locks: buildLocksSummary(),
+      trans_enabled: transEnabled,
+      trans_count: transCount,
       toggles: {
         ctrlSpeedup: state.ctrlSpeedup,
         speedRate: state.speedRate,
@@ -610,6 +800,10 @@
             if (window.ConfigManager) {
               ConfigManager.alwaysDash = !!v;
             }
+          } else if (k === "transEnabled") {
+            transEnabled = !!v;
+            refreshLiveUi();
+            pendingToast = transEnabled ? "已开启游戏内实时翻译" : "已暂停游戏内实时翻译（切回原文）";
           } else if (Object.prototype.hasOwnProperty.call(state, k)) {
             state[k] = !!v;
           }
@@ -1738,6 +1932,10 @@
           } catch (_) {}
           break;
         }
+        case "reloadTranslation": {
+          fetchLiveTranslations(!!cmd.silent);
+          break;
+        }
         case "evalJs": {
           var codeStr = String(cmd.code || "");
           var outStr = "";
@@ -1815,6 +2013,9 @@
     }
     if (params.bridgePort > 0) {
       setInterval(pollOnce, 250);
+      setTimeout(function () {
+        fetchLiveTranslations(true);
+      }, 650);
     }
   }
 

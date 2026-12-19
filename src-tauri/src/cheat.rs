@@ -197,6 +197,8 @@ pub struct LiveCheatSnapshot {
     pub actors: Vec<Value>,
     pub locks: Value,
     pub toggles: LiveToggles,
+    pub trans_enabled: bool,
+    pub trans_count: u32,
     pub query_result: Option<Value>,
     pub last_toast: Option<String>,
     pub toast_seq: u64,
@@ -231,6 +233,8 @@ struct BridgeInner {
     actors: Vec<Value>,
     locks: Value,
     toggles: LiveToggles,
+    trans_enabled: bool,
+    trans_count: u32,
     query_result: Option<Value>,
     last_toast: Option<String>,
     toast_seq: u64,
@@ -254,6 +258,8 @@ impl CheatBridge {
         init.active_speed = 1;
         init.locks = json!({ "gold": null, "switches": [], "variables": [] });
         init.toggles = LiveToggles::default();
+        init.trans_enabled = true;
+        init.trans_count = 0;
         Self {
             inner: Arc::new(Mutex::new(init)),
         }
@@ -332,6 +338,8 @@ impl CheatBridge {
             guard.scene_name.clear();
             guard.actors.clear();
             guard.locks = json!({ "gold": null, "switches": [], "variables": [] });
+            guard.trans_enabled = true;
+            guard.trans_count = 0;
             guard.query_result = None;
             guard.pending_commands.clear();
             guard.toggles = LiveToggles {
@@ -391,6 +399,8 @@ impl CheatBridge {
             actors: guard.actors.clone(),
             locks: guard.locks.clone(),
             toggles: guard.toggles.clone(),
+            trans_enabled: guard.trans_enabled,
+            trans_count: guard.trans_count,
             query_result: guard.query_result.clone(),
             last_toast: guard.last_toast.clone(),
             toast_seq: guard.toast_seq,
@@ -466,6 +476,19 @@ fn handle_http_client(mut stream: TcpStream, inner: Arc<Mutex<BridgeInner>>) {
         return;
     }
 
+    if method == "GET" && (path == "/translations" || path.starts_with("/translations?")) {
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(6)));
+        let response_json = process_translations_request(path, &inner);
+        let body_bytes = response_json.as_bytes();
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body_bytes.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(body_bytes);
+        return;
+    }
+
     let resp = "HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     let _ = stream.write_all(resp.as_bytes());
 }
@@ -524,6 +547,12 @@ fn process_poll_payload(body: &[u8], inner: &Arc<Mutex<BridgeInner>>) -> String 
             guard.toggles = t;
         }
     }
+    if let Some(te) = parsed.get("trans_enabled").and_then(Value::as_bool) {
+        guard.trans_enabled = te;
+    }
+    if let Some(tc) = parsed.get("trans_count").and_then(Value::as_u64) {
+        guard.trans_count = tc as u32;
+    }
     if let Some(qres) = parsed.get("query_result") {
         if !qres.is_null() {
             guard.query_result = Some(qres.clone());
@@ -541,6 +570,73 @@ fn process_poll_payload(body: &[u8], inner: &Arc<Mutex<BridgeInner>>) -> String 
         .unwrap_or_else(|_| "{\"commands\":[]}".to_string())
 }
 
+fn extract_query_param<'a>(path: &'a str, key: &str) -> Option<&'a str> {
+    let (_, qs) = path.split_once('?')?;
+    for pair in qs.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+pub fn build_live_translation_payload(root: &Path) -> Value {
+    let tr_dir = root.join(".saku").join("translations");
+    let primary = tr_dir.join("zh-CN.json");
+    let chosen = if primary.is_file() {
+        Some(primary)
+    } else if let Ok(rd) = fs::read_dir(&tr_dir) {
+        rd.filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+    } else {
+        None
+    };
+
+    let Some(file_path) = chosen else {
+        return json!({ "ok": true, "count": 0, "map": {} });
+    };
+    let Ok(bytes) = fs::read(&file_path) else {
+        return json!({ "ok": false, "count": 0, "map": {} });
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return json!({ "ok": false, "count": 0, "map": {} });
+    };
+
+    let mut dict = serde_json::Map::new();
+    if let Some(entries) = val.get("entries").and_then(Value::as_array) {
+        for entry in entries {
+            let src = entry.get("source").and_then(Value::as_str).unwrap_or("");
+            let dst = entry.get("target").and_then(Value::as_str).unwrap_or("");
+            if !src.is_empty() && !dst.trim().is_empty() && src != dst {
+                dict.entry(src.to_string())
+                    .or_insert_with(|| Value::String(dst.to_string()));
+            }
+        }
+    }
+    let count = dict.len();
+    json!({ "ok": true, "count": count, "map": Value::Object(dict) })
+}
+
+fn process_translations_request(path: &str, inner: &Arc<Mutex<BridgeInner>>) -> String {
+    let (expected_token, root_opt) = match inner.lock() {
+        Ok(guard) => (guard.token.clone(), guard.game_root.clone()),
+        Err(_) => return "{\"ok\":false,\"count\":0,\"map\":{}}".to_string(),
+    };
+    let incoming_token = extract_query_param(path, "token").unwrap_or("");
+    if !expected_token.is_empty() && incoming_token != expected_token {
+        return "{\"ok\":false,\"count\":0,\"map\":{}}".to_string();
+    }
+    let Some(root) = root_opt else {
+        return "{\"ok\":true,\"count\":0,\"map\":{}}".to_string();
+    };
+    let payload = build_live_translation_payload(&root);
+    serde_json::to_string(&payload)
+        .unwrap_or_else(|_| "{\"ok\":false,\"count\":0,\"map\":{}}".to_string())
+}
+
 // ---------------------------------------------------------------------------
 // Standalone Tauri Overlay Window Management (Owned by SakuGame Process)
 // ---------------------------------------------------------------------------
@@ -553,7 +649,6 @@ pub fn open_overlay_window(app: &AppHandle, start_collapsed: bool) -> AppResult<
     };
     if let Some(win) = app.get_webview_window(OVERLAY_WINDOW_LABEL) {
         let _ = win.unminimize();
-        let _ = win.set_always_on_top(true);
         let _ = win.show();
         return Ok(());
     }
@@ -564,7 +659,7 @@ pub fn open_overlay_window(app: &AppHandle, start_collapsed: bool) -> AppResult<
     )
     .title("Saku 实时修改器")
     .decorations(false)
-    .always_on_top(true)
+    .always_on_top(false)
     .resizable(!start_collapsed)
     .inner_size(w, h)
     .position(36.0, 48.0)

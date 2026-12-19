@@ -1,8 +1,15 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { api, errorText } from "../api";
-import type { LiveCheatActor, LiveCheatSnapshot } from "../types";
+import type {
+  LiveCheatActor,
+  LiveCheatSnapshot,
+  TranslationConfig,
+  TranslationJobSnapshot,
+  TranslationStatus,
+} from "../types";
 
 type TabKey =
   | "home"
@@ -14,6 +21,7 @@ type TabKey =
   | "actors"
   | "maps"
   | "commonEvents"
+  | "translation"
   | "locks"
   | "debug";
 
@@ -27,6 +35,7 @@ const TABS: Array<{ key: TabKey; label: string }> = [
   { key: "actors", label: "角色" },
   { key: "maps", label: "地图" },
   { key: "commonEvents", label: "公共事件" },
+  { key: "translation", label: "翻译" },
   { key: "locks", label: "数据锁定" },
   { key: "debug", label: "调试" },
 ];
@@ -70,7 +79,7 @@ const appWin = getCurrentWindow();
 const theme = ref<"teal" | "dark">(
   localStorage.getItem("saku_cheat_theme") === "dark" ? "dark" : "teal",
 );
-const pinned = ref(true);
+const pinned = ref(false);
 const compact = ref(window.innerHeight < 120);
 const activeTab = ref<TabKey>("home");
 const snapshot = ref<LiveCheatSnapshot | null>(null);
@@ -197,6 +206,42 @@ const eventInfo = ref<Record<string, unknown> | null>(null);
 const jsCode = ref("$gameParty.gold()");
 const jsOutput = ref("");
 const jsOk = ref(true);
+
+// Live Translation tab state (migrated into CheatWindow with automatic live hot-reload)
+const trConfig = ref<TranslationConfig>({
+  provider: "free",
+  free_engine: "auto",
+  target_lang: "zh-CN",
+  source_lang: "ja",
+  batch_size: 50,
+  free_concurrency: 6,
+  online_concurrency: 4,
+  use_tm: true,
+  custom_prompt: "",
+  local_base_url: "http://127.0.0.1:11434",
+  local_model: "qwen2.5:7b",
+  local_api_key: "",
+  online_base_url: "https://api.deepseek.com/v1",
+  online_model: "deepseek-chat",
+  online_api_key: "",
+});
+const trStatus = ref<TranslationStatus | null>(null);
+const trJob = ref<TranslationJobSnapshot | null>(null);
+const trBusy = ref(false);
+const trOverwriteMtool = ref(true);
+const trLocalModels = ref<string[]>([]);
+const trTestMsg = ref("");
+let trJobTimer: number | null = null;
+let trLastHotLoadedCount = 0;
+let trWasRunning = false;
+let trLoadedForGameId: number | null = null;
+
+const ONLINE_PRESETS = [
+  { label: "DeepSeek", url: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+  { label: "硅基流动", url: "https://api.siliconflow.cn/v1", model: "Qwen/Qwen2.5-7B-Instruct" },
+  { label: "OpenRouter", url: "https://openrouter.ai/api/v1", model: "deepseek/deepseek-chat" },
+  { label: "OpenAI", url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+];
 
 let reqSeq = 1;
 let lastProcessedReqId = 0;
@@ -613,6 +658,8 @@ watch(activeTab, (tab) => {
     else requestMaps();
   } else if (tab === "commonEvents") {
     requestCommonEvents();
+  } else if (tab === "translation") {
+    void loadTranslationState();
   } else if (tab === "debug") {
     inspectEvent(false);
   }
@@ -933,6 +980,294 @@ function triggerLabel(t: number): string {
   return "手动调用";
 }
 
+// --- Live Translation Tab Helpers (Play + Translate + Auto Hot-Load) ---
+const activeGameId = computed<number | null>(() => snapshot.value?.game_id ?? null);
+const trRunning = computed<boolean>(() => !!trJob.value?.running);
+const trTotal = computed<number>(() => trJob.value?.total || trStatus.value?.total || 0);
+const trTranslated = computed<number>(() =>
+  trJob.value && trJob.value.total > 0 ? trJob.value.translated : trStatus.value?.translated || 0,
+);
+const trPending = computed<number>(() =>
+  trJob.value && trJob.value.total > 0 ? trJob.value.pending : trStatus.value?.pending || 0,
+);
+const trPercent = computed<number>(() =>
+  trTotal.value > 0 ? Math.min(100, Math.round((trTranslated.value / trTotal.value) * 100)) : 0,
+);
+
+function reloadGameTranslations(silent = false) {
+  void sendCmd({ type: "reloadTranslation", silent });
+}
+
+function stopTrJobPolling() {
+  if (trJobTimer !== null) {
+    window.clearInterval(trJobTimer);
+    trJobTimer = null;
+  }
+}
+
+async function pollTrJobOnce() {
+  const gid = activeGameId.value;
+  if (!gid) return;
+  try {
+    const snap = await api.translationJobStatus(gid);
+    trJob.value = snap;
+
+    // Auto hot-load into running game periodically while translating
+    if (snap.running && snap.translated - trLastHotLoadedCount >= 500) {
+      trLastHotLoadedCount = snap.translated;
+      reloadGameTranslations(true);
+    }
+
+    if (!snap.running) {
+      stopTrJobPolling();
+      trStatus.value = await api.translationStatus(gid);
+      if (trWasRunning) {
+        trWasRunning = false;
+        if (snap.error) {
+          showToast(`翻译中断：${snap.error}`);
+        } else {
+          trLastHotLoadedCount = snap.translated;
+          reloadGameTranslations(false);
+          if (snap.cancelled) {
+            showToast(`已停止翻译并热载入已译 ${snap.translated} 条`);
+          } else {
+            showToast(`翻译完成（${snap.translated}/${snap.total}），已自动热载入游戏`);
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore transient poll error
+  }
+}
+
+function ensureTrJobPolling() {
+  if (trJobTimer !== null) return;
+  trJobTimer = window.setInterval(() => {
+    void pollTrJobOnce();
+  }, 600);
+}
+
+async function loadTranslationState() {
+  try {
+    const cfg = await api.translationGetConfig();
+    trConfig.value = cfg;
+  } catch (err) {
+    showToast(errorText(err));
+  }
+  const gid = activeGameId.value;
+  if (!gid) return;
+  trLoadedForGameId = gid;
+  try {
+    const [st, job] = await Promise.all([
+      api.translationStatus(gid),
+      api.translationJobStatus(gid),
+    ]);
+    trStatus.value = st;
+    trJob.value = job;
+    trLastHotLoadedCount = st.translated;
+    if (job.running) {
+      trWasRunning = true;
+      ensureTrJobPolling();
+    }
+  } catch (err) {
+    showToast(errorText(err));
+  }
+}
+
+watch(activeGameId, (gid) => {
+  if (gid && gid !== trLoadedForGameId && activeTab.value === "translation") {
+    void loadTranslationState();
+  }
+});
+
+async function saveTrConfig() {
+  trBusy.value = true;
+  try {
+    trConfig.value = await api.translationSetConfig(trConfig.value);
+    const gid = activeGameId.value;
+    if (gid) trStatus.value = await api.translationStatus(gid);
+    showToast("翻译配置已保存");
+  } catch (err) {
+    showToast(errorText(err));
+  } finally {
+    trBusy.value = false;
+  }
+}
+
+async function testTrChannel() {
+  trBusy.value = true;
+  trTestMsg.value = "测试中...";
+  try {
+    const saved = await api.translationSetConfig(trConfig.value);
+    trConfig.value = saved;
+    const msg = await api.translationTest(saved);
+    trTestMsg.value = msg;
+    showToast("翻译通道测试成功");
+  } catch (err) {
+    trTestMsg.value = errorText(err);
+    showToast(trTestMsg.value);
+  } finally {
+    trBusy.value = false;
+  }
+}
+
+async function detectLocalModels() {
+  trBusy.value = true;
+  try {
+    const list = await api.translationListLocalModels(trConfig.value.local_base_url);
+    trLocalModels.value = list;
+    showToast(list.length ? `检测到 ${list.length} 个本地模型` : "未检测到本地模型");
+  } catch (err) {
+    showToast(errorText(err));
+  } finally {
+    trBusy.value = false;
+  }
+}
+
+async function startOneClickLiveTranslate() {
+  const gid = activeGameId.value;
+  if (!gid) {
+    showToast("请先从 SakuGame 启动一款 RPG Maker MV/MZ 游戏");
+    return;
+  }
+  trBusy.value = true;
+  try {
+    trConfig.value = await api.translationSetConfig(trConfig.value);
+    let st = await api.translationStatus(gid);
+    trStatus.value = st;
+    if (!st.supported) {
+      showToast("当前游戏暂不支持 MV/MZ 文本翻译");
+      return;
+    }
+    if (st.total === 0) {
+      showToast("正在扫描游戏文本...");
+      st = await api.translationExtract(gid);
+      trStatus.value = st;
+    }
+    if (st.pending === 0 && st.translated > 0) {
+      reloadGameTranslations(false);
+      showToast(`全部 ${st.translated} 条已译完，已热载入游戏`);
+      return;
+    }
+    trLastHotLoadedCount = st.translated;
+    trWasRunning = true;
+    const job = await api.translationStartJob(gid);
+    trJob.value = job;
+    ensureTrJobPolling();
+    showToast("后台极速翻译已启动，可继续正常游玩，译完将自动热载入");
+  } catch (err) {
+    trWasRunning = false;
+    showToast(errorText(err));
+  } finally {
+    trBusy.value = false;
+  }
+}
+
+async function rescanTrText() {
+  const gid = activeGameId.value;
+  if (!gid) return;
+  trBusy.value = true;
+  try {
+    const st = await api.translationExtract(gid);
+    trStatus.value = st;
+    showToast(`扫描完成：共 ${st.total} 条（已译 ${st.translated} / 待译 ${st.pending}）`);
+  } catch (err) {
+    showToast(errorText(err));
+  } finally {
+    trBusy.value = false;
+  }
+}
+
+async function stopTrJob() {
+  try {
+    await api.translationStopJob();
+    showToast("正在停止并保存已译内容...");
+  } catch (err) {
+    showToast(errorText(err));
+  }
+}
+
+async function importMtoolLive() {
+  const gid = activeGameId.value;
+  if (!gid) {
+    showToast("请先启动一款 MV/MZ 游戏");
+    return;
+  }
+  const picked = await openDialog({
+    title: "选择 MTool 翻译文件 (ManualTransFile.json / Tradata.json)",
+    filters: [{ name: "JSON", extensions: ["json"] }],
+  });
+  if (!picked || Array.isArray(picked)) return;
+  trBusy.value = true;
+  try {
+    if (!trStatus.value || trStatus.value.total === 0) {
+      trStatus.value = await api.translationExtract(gid);
+    }
+    const res = await api.translationImportMtool(gid, picked, trOverwriteMtool.value);
+    trStatus.value = res.status;
+    reloadGameTranslations(false);
+    showToast(`导入成功：命中 ${res.matched} 条（更新 ${res.updated}），已热载入游戏`);
+  } catch (err) {
+    showToast(errorText(err));
+  } finally {
+    trBusy.value = false;
+  }
+}
+
+async function exportMtoolLive() {
+  const gid = activeGameId.value;
+  if (!gid) return;
+  const picked = await saveDialog({
+    title: "导出 MTool 翻译文件",
+    defaultPath: "ManualTransFile.json",
+    filters: [{ name: "JSON", extensions: ["json"] }],
+  });
+  if (!picked) return;
+  trBusy.value = true;
+  try {
+    const res = await api.translationExportMtool(gid, picked);
+    showToast(`已导出 ${res.exported} 条译文到 ${res.file}`);
+  } catch (err) {
+    showToast(errorText(err));
+  } finally {
+    trBusy.value = false;
+  }
+}
+
+async function applyTrToDisk() {
+  const gid = activeGameId.value;
+  if (!gid) return;
+  trBusy.value = true;
+  try {
+    trStatus.value = await api.translationApply(gid);
+    showToast("已永久写入游戏数据文件（原始文件已备份）");
+  } catch (err) {
+    showToast(errorText(err));
+  } finally {
+    trBusy.value = false;
+  }
+}
+
+async function restoreTrDisk() {
+  const gid = activeGameId.value;
+  if (!gid) return;
+  trBusy.value = true;
+  try {
+    trStatus.value = await api.translationRestore(gid);
+    showToast("已还原游戏原始数据文件");
+  } catch (err) {
+    showToast(errorText(err));
+  } finally {
+    trBusy.value = false;
+  }
+}
+
+function applyOnlinePreset(url: string, model: string) {
+  trConfig.value.online_base_url = url;
+  trConfig.value.online_model = model;
+}
+
 onMounted(() => {
   void pollLive();
   pollTimer = window.setInterval(pollLive, 400);
@@ -941,6 +1276,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   if (pollTimer !== null) window.clearInterval(pollTimer);
   if (toastTimer !== null) window.clearTimeout(toastTimer);
+  stopTrJobPolling();
 });
 </script>
 
@@ -2137,7 +2473,269 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- ==================== Tab 10: 数据锁定 ==================== -->
+      <!-- ==================== Tab 10: 实时翻译（边玩边译 + 自动热载入） ==================== -->
+      <div v-else-if="activeTab === 'translation'" class="tr-page">
+        <div class="tr-card">
+          <div class="mt-row mt-row-wrap">
+            <span class="row-label strong">游戏内实时热载入</span>
+            <label class="mt-chk" title="无需重启游戏，实时翻译对话/选项/菜单/技能/物品，随时可切回原文">
+              <input
+                type="checkbox"
+                :checked="snapshot?.trans_enabled ?? true"
+                @change="setToggle('transEnabled', ($event.target as HTMLInputElement).checked)"
+              />
+              启用实时翻译（免重启）
+            </label>
+            <span class="tr-live-badge" :class="{ active: (snapshot?.trans_count ?? 0) > 0 }">
+              游戏内已热载入 {{ snapshot?.trans_count ?? 0 }} 条
+            </span>
+            <button type="button" class="mt-btn mini" @click="reloadGameTranslations(false)">
+              立即热载入
+            </button>
+            <span class="count-hint">
+              记忆库缓存 {{ trJob?.tm_total || trStatus?.tm_total || 0 }} 条
+            </span>
+          </div>
+
+          <div class="mt-row mt-row-wrap">
+            <button
+              v-if="!trRunning"
+              type="button"
+              class="mt-btn btn-active"
+              :disabled="trBusy || !activeGameId"
+              @click="startOneClickLiveTranslate"
+            >
+              ⚡ 一键扫描并后台翻译（翻完自动热载入）
+            </button>
+            <button v-else type="button" class="mt-btn btn-locked" @click="stopTrJob">
+              ⏹ 停止翻译（保留并载入已译）
+            </button>
+            <button
+              type="button"
+              class="mt-btn"
+              :disabled="trBusy || trRunning || !activeGameId"
+              @click="rescanTrText"
+            >
+              重新扫描文本
+            </button>
+            <button
+              type="button"
+              class="mt-btn"
+              :disabled="trBusy || trRunning || !activeGameId"
+              @click="importMtoolLive"
+            >
+              导入 MTool
+            </button>
+            <button
+              type="button"
+              class="mt-btn"
+              :disabled="trBusy || !activeGameId || trTranslated === 0"
+              @click="exportMtoolLive"
+            >
+              导出 MTool
+            </button>
+            <span class="row-sep"></span>
+            <button
+              type="button"
+              class="mt-btn"
+              :disabled="trBusy || trRunning || !activeGameId || trTranslated === 0"
+              title="将译文永久写入游戏 data/*.json（自动备份原文件）"
+              @click="applyTrToDisk"
+            >
+              写入游戏文件
+            </button>
+            <button
+              v-if="trStatus?.applied"
+              type="button"
+              class="mt-btn"
+              :disabled="trBusy || trRunning"
+              @click="restoreTrDisk"
+            >
+              还原原文件
+            </button>
+          </div>
+
+          <div class="tr-progress-wrap">
+            <div class="tr-bar">
+              <div class="tr-bar-fill" :style="{ width: `${trPercent}%` }"></div>
+            </div>
+            <div class="tr-stats mono">
+              <span>进度：{{ trTranslated }} / {{ trTotal }} ({{ trPercent }}%) · 待译 {{ trPending }}</span>
+              <span v-if="trRunning && trJob">
+                速度：{{ Math.round(trJob.speed_per_sec) }} 条/秒 · 记忆库命中 {{ trJob.tm_hits }} ·
+                通道 {{ trJob.active_engine || trConfig.provider }}
+              </span>
+              <span v-else-if="!activeGameId">请先从 SakuGame 启动一款 RPG Maker MV/MZ 游戏</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="tr-card flex-1">
+          <div class="mt-row mt-row-wrap">
+            <span class="row-label strong">翻译渠道:</span>
+            <button
+              type="button"
+              class="mt-btn"
+              :class="{ 'btn-active': trConfig.provider === 'free' }"
+              @click="trConfig.provider = 'free'"
+            >
+              免费翻译（国内必应直连）
+            </button>
+            <button
+              type="button"
+              class="mt-btn"
+              :class="{ 'btn-active': trConfig.provider === 'online' }"
+              @click="trConfig.provider = 'online'"
+            >
+              在线 API
+            </button>
+            <button
+              type="button"
+              class="mt-btn"
+              :class="{ 'btn-active': trConfig.provider === 'local' }"
+              @click="trConfig.provider = 'local'"
+            >
+              本地模型 (Ollama)
+            </button>
+            <span class="row-sep"></span>
+            <label class="mt-chk">
+              <input v-model="trConfig.use_tm" type="checkbox" />
+              跨游戏翻译记忆库
+            </label>
+            <button type="button" class="mt-btn" :disabled="trBusy" @click="saveTrConfig">
+              保存配置
+            </button>
+            <button type="button" class="mt-btn" :disabled="trBusy" @click="testTrChannel">
+              测试通道
+            </button>
+          </div>
+
+          <!-- 免费渠道配置 -->
+          <div v-if="trConfig.provider === 'free'" class="tr-cfg-body">
+            <div class="mt-row mt-row-wrap">
+              <span class="row-label">免费引擎:</span>
+              <select v-model="trConfig.free_engine" class="mt-select w-sel">
+                <option value="auto">自动（国内必应直连优先 + 谷歌热备）</option>
+                <option value="bing">仅必应免费（国内免翻墙满速）</option>
+                <option value="google">仅谷歌免费（需网络可达）</option>
+              </select>
+              <span class="row-label">并发路数:</span>
+              <input
+                v-model.number="trConfig.free_concurrency"
+                type="number"
+                min="1"
+                max="12"
+                class="mt-input w-tiny"
+              />
+              <span class="row-label">每批条数:</span>
+              <input
+                v-model.number="trConfig.batch_size"
+                type="number"
+                min="10"
+                max="100"
+                class="mt-input w-tiny"
+              />
+            </div>
+            <div class="muted-note">
+              国内网络实测 6 路并发必应直连约 2,500~3,000 条/秒，几秒即可翻完整部游戏并在翻译中/完成后自动热载入到运行中的游戏里。
+            </div>
+          </div>
+
+          <!-- 在线 API 配置 -->
+          <div v-else-if="trConfig.provider === 'online'" class="tr-cfg-body">
+            <div class="mt-row mt-row-wrap">
+              <span class="row-label">一键预设:</span>
+              <button
+                v-for="p in ONLINE_PRESETS"
+                :key="p.label"
+                type="button"
+                class="mt-btn mini"
+                @click="applyOnlinePreset(p.url, p.model)"
+              >
+                {{ p.label }}
+              </button>
+              <span class="row-label">并发:</span>
+              <input
+                v-model.number="trConfig.online_concurrency"
+                type="number"
+                min="1"
+                max="10"
+                class="mt-input w-tiny"
+              />
+              <span class="row-label">批大小:</span>
+              <input
+                v-model.number="trConfig.batch_size"
+                type="number"
+                min="5"
+                max="100"
+                class="mt-input w-tiny"
+              />
+            </div>
+            <div class="mt-row mt-row-wrap">
+              <span class="row-label">接口地址:</span>
+              <input v-model="trConfig.online_base_url" type="text" class="mt-input flex-1" />
+              <span class="row-label">模型:</span>
+              <input v-model="trConfig.online_model" type="text" class="mt-input w-lock" />
+            </div>
+            <div class="mt-row mt-row-wrap">
+              <span class="row-label">API Key:</span>
+              <input
+                v-model="trConfig.online_api_key"
+                type="password"
+                class="mt-input flex-1"
+                placeholder="sk-..."
+              />
+              <span class="row-label">术语提示:</span>
+              <input
+                v-model="trConfig.custom_prompt"
+                type="text"
+                class="mt-input flex-1"
+                placeholder="可选：角色名/专有名词对照..."
+              />
+            </div>
+          </div>
+
+          <!-- 本地模型配置 -->
+          <div v-else class="tr-cfg-body">
+            <div class="mt-row mt-row-wrap">
+              <span class="row-label">服务地址:</span>
+              <input v-model="trConfig.local_base_url" type="text" class="mt-input flex-1" />
+              <button type="button" class="mt-btn mini" :disabled="trBusy" @click="detectLocalModels">
+                检测模型
+              </button>
+              <span class="row-label">批大小:</span>
+              <input
+                v-model.number="trConfig.batch_size"
+                type="number"
+                min="5"
+                max="60"
+                class="mt-input w-tiny"
+              />
+            </div>
+            <div class="mt-row mt-row-wrap">
+              <span class="row-label">模型名:</span>
+              <input v-model="trConfig.local_model" type="text" class="mt-input w-lock" />
+              <button
+                v-for="m in trLocalModels"
+                :key="m"
+                type="button"
+                class="mt-btn mini"
+                :class="{ 'btn-active': trConfig.local_model === m }"
+                @click="trConfig.local_model = m"
+              >
+                {{ m }}
+              </button>
+            </div>
+            <div class="muted-note">
+              推荐使用纯文本日译中模型（如 qwen2.5:7b / Sakura-7B），避免使用带 -vl 的视觉模型。
+            </div>
+          </div>
+
+          <div v-if="trTestMsg" class="tr-test-out mono">{{ trTestMsg }}</div>
+        </div>
+      </div>
+
+      <!-- ==================== Tab 11: 数据锁定 ==================== -->
       <div v-else-if="activeTab === 'locks'" class="table-page">
         <div class="toolbar">
           <span class="row-label">当前已启用 {{ totalLockCount }} 项实时锁定</span>
@@ -2586,7 +3184,7 @@ onBeforeUnmount(() => {
 }
 
 .mt-tab {
-  padding: 3px 10px;
+  padding: 3px 8px;
   font-size: 12px;
   font-weight: 500;
   background: var(--tab-bg);
@@ -3433,6 +4031,109 @@ onBeforeUnmount(() => {
 .muted-note {
   font-size: 12px;
   color: var(--fg-muted);
+}
+
+/* ==================== Live Translation Tab ==================== */
+.tr-page {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  height: 100%;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.tr-card {
+  padding: 9px 11px;
+  background: var(--panel-bg);
+  border: 1px solid var(--panel-border);
+  border-radius: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tr-live-badge {
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 3px;
+  background: rgba(148, 163, 184, 0.25);
+  color: var(--fg);
+}
+
+.tr-live-badge.active {
+  background: #16a34a;
+  color: #ffffff;
+}
+
+.tr-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tr-bar {
+  height: 8px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.28);
+  overflow: hidden;
+}
+
+.tr-bar-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #38bdf8, #22c55e);
+  transition: width 0.2s ease;
+}
+
+.tr-stats {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--fg-muted);
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tr-cfg-body {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.mt-window select.mt-select {
+  height: 24px;
+  width: auto;
+  padding: 0 7px;
+  font-size: 12px;
+  background: var(--input-bg);
+  color: var(--input-fg);
+  border: 1px solid var(--input-border);
+  border-radius: 4px;
+  outline: none;
+}
+
+.theme-teal select.mt-select option {
+  background: #0b495a;
+  color: #eef8fb;
+}
+
+.theme-dark select.mt-select option {
+  background: #1d2736;
+  color: #eef4fc;
+}
+
+.w-sel {
+  min-width: 240px;
+}
+
+.tr-test-out {
+  padding: 5px 8px;
+  border-radius: 3px;
+  background: rgba(0, 0, 0, 0.26);
+  font-size: 11.5px;
+  color: var(--fg);
+  word-break: break-all;
 }
 
 /* ==================== Debug Page ==================== */
