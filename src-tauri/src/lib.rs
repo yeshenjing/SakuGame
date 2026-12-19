@@ -202,6 +202,8 @@ pub fn run() {
             commands::check_game_videos,
             commands::update_game_metadata,
             commands::import_game_meta_image,
+            commands::import_game_meta_image_bytes,
+            commands::import_game_meta_image_from_clipboard,
             commands::update_game_user_notes,
             commands::import_user_note_image,
             commands::open_plugin_dir,

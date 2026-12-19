@@ -3989,6 +3989,10 @@ pub fn update_game_metadata(
     let meta = state.db.with_mut(|conn| {
         let tx = conn.transaction()?;
         let meta = metadata::apply_manual_patch(&tx, game_id, &patch)?;
+        tx.execute(
+            "UPDATE games SET updated_at=?1 WHERE id=?2",
+            params![Db::now(), game_id],
+        )?;
         tx.commit()?;
         Ok(meta)
     })?;
@@ -4026,6 +4030,32 @@ pub fn import_game_meta_image(
 ) -> AppResult<String> {
     let (repository_id, game_uuid) = game_meta_identity(&state, game_id)?;
     metadata::import_meta_image(repository_id, &game_uuid, Path::new(&source_path), kind)
+}
+
+#[tauri::command]
+pub fn import_game_meta_image_bytes(
+    state: State<'_, AppState>,
+    game_id: i64,
+    bytes: Vec<u8>,
+    ext: String,
+    kind: MetaImageKind,
+) -> AppResult<String> {
+    let (repository_id, game_uuid) = game_meta_identity(&state, game_id)?;
+    metadata::import_meta_image_bytes(repository_id, &game_uuid, &bytes, &ext, kind)
+}
+
+#[tauri::command]
+pub async fn import_game_meta_image_from_clipboard(
+    state: State<'_, AppState>,
+    game_id: i64,
+    kind: MetaImageKind,
+) -> AppResult<String> {
+    let (repository_id, game_uuid) = game_meta_identity(&state, game_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        metadata::import_meta_image_from_clipboard(repository_id, &game_uuid, kind)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("读取剪贴板图片失败：{e}")))?
 }
 
 // ---------------------------------------------------------------------------

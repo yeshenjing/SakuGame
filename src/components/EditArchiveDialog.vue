@@ -838,10 +838,12 @@ function onDocMouseDown(event: MouseEvent) {
 onMounted(() => {
   document.addEventListener("mousedown", onDocMouseDown);
   window.addEventListener("keydown", onDocKeyDown, true);
+  window.addEventListener("paste", onWindowPaste);
 });
 onBeforeUnmount(() => {
   document.removeEventListener("mousedown", onDocMouseDown);
   window.removeEventListener("keydown", onDocKeyDown, true);
+  window.removeEventListener("paste", onWindowPaste);
 });
 
 function toggleTag(id: string) {
@@ -1155,6 +1157,7 @@ function removeDetailImg(sectionIndex: number, imageIndex: number) {
 // ---------------------------------------------------------------------------
 
 const mediaBusy = ref(false);
+const coverBust = ref(0);
 
 /** 样本图只显示本地已落盘的文件（远程地址在灯箱里可用，但这里不加载外链） */
 function sampleSrc(sample: DetailImageDraft): string {
@@ -1163,7 +1166,7 @@ function sampleSrc(sample: DetailImageDraft): string {
 
 const coverSrc = computed(() => {
   const local = metaDraft.value.coverLocal;
-  if (local) return convertFileSrc(local);
+  if (local) return `${convertFileSrc(local)}?v=${coverBust.value}`;
   return metaDraft.value.coverUrl ?? "";
 });
 
@@ -1191,11 +1194,113 @@ async function pickCover() {
     const localPath = await api.importGameMetaImage(props.detail.id, picked, "cover");
     metaDraft.value.coverLocal = localPath;
     metaDraft.value.coverUrl = null;
+    coverBust.value++;
     emit("toast", "已更换主封面（保存更改后生效）");
   } catch (e) {
     emit("toast", errorText(e), true);
   } finally {
     mediaBusy.value = false;
+  }
+}
+
+function extFromMime(mime: string): string {
+  const m = mime.toLowerCase();
+  if (m.includes("jpeg") || m.includes("jpg")) return "jpg";
+  if (m.includes("webp")) return "webp";
+  if (m.includes("gif")) return "gif";
+  if (m.includes("bmp")) return "bmp";
+  return "png";
+}
+
+async function importBlobAsMetaImage(blob: Blob, kind: "cover" | "sample"): Promise<string> {
+  const buf = await blob.arrayBuffer();
+  const bytes = Array.from(new Uint8Array(buf));
+  const ext = extFromMime(blob.type || "image/png");
+  return api.importGameMetaImageBytes(props.detail.id, bytes, ext, kind);
+}
+
+async function readClipboardImageBlob(): Promise<Blob | null> {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.read === "function") {
+      const items = await navigator.clipboard.read();
+      for (const item of items) {
+        const imgType = item.types.find((t) => t.startsWith("image/"));
+        if (imgType) {
+          return await item.getType(imgType);
+        }
+      }
+    }
+  } catch {
+    // WebView2 若拒绝前端剪贴板权限或剪贴板为文件引用，自动回退到后端原生读取
+  }
+  return null;
+}
+
+async function pasteCoverFromClipboard() {
+  if (mediaBusy.value) return;
+  try {
+    mediaBusy.value = true;
+    const blob = await readClipboardImageBlob();
+    const localPath = blob
+      ? await importBlobAsMetaImage(blob, "cover")
+      : await api.importGameMetaImageFromClipboard(props.detail.id, "cover");
+    metaDraft.value.coverLocal = localPath;
+    metaDraft.value.coverUrl = null;
+    coverBust.value++;
+    emit("toast", "已从剪贴板粘贴主封面（保存更改后生效）");
+  } catch (e) {
+    emit("toast", errorText(e), true);
+  } finally {
+    mediaBusy.value = false;
+  }
+}
+
+async function pasteSampleFromClipboard() {
+  if (mediaBusy.value) return;
+  try {
+    mediaBusy.value = true;
+    const blob = await readClipboardImageBlob();
+    const localPath = blob
+      ? await importBlobAsMetaImage(blob, "sample")
+      : await api.importGameMetaImageFromClipboard(props.detail.id, "sample");
+    metaDraft.value.samples.push({ url: "", localPath });
+    emit("toast", "已从剪贴板添加样本预览图（保存更改后生效）");
+  } catch (e) {
+    emit("toast", errorText(e), true);
+  } finally {
+    mediaBusy.value = false;
+  }
+}
+
+async function onWindowPaste(event: ClipboardEvent) {
+  if (activeMtab.value !== "media" || mediaBusy.value) return;
+  const target = event.target as HTMLElement | null;
+  if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) {
+    return;
+  }
+  const items = event.clipboardData?.items;
+  if (!items) return;
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (it.type && it.type.startsWith("image/")) {
+      const file = it.getAsFile();
+      if (file) {
+        event.preventDefault();
+        try {
+          mediaBusy.value = true;
+          const localPath = await importBlobAsMetaImage(file, "cover");
+          metaDraft.value.coverLocal = localPath;
+          metaDraft.value.coverUrl = null;
+          coverBust.value++;
+          emit("toast", "已通过 Ctrl+V 粘贴主封面（保存更改后生效）");
+        } catch (e) {
+          emit("toast", errorText(e), true);
+        } finally {
+          mediaBusy.value = false;
+        }
+        return;
+      }
+    }
   }
 }
 
@@ -2963,12 +3068,16 @@ async function requestClose() {
             </div>
             <div class="earc-media-cover-side">
               <div class="earc-media-cover-desc">
-                首页卡片与详情页灯箱首图共用同一张主封面；选择本地图片后会复制进
-                <span class="mono">SakuMeta/</span> 目录统一管理。<br />
+                首页卡片与详情页灯箱首图共用同一张主封面；选择或粘贴图片后会存入
+                <span class="mono">SakuMeta/</span> 目录统一管理，支持截图后直接按
+                <span class="mono">Ctrl+V</span> 粘贴。<br />
                 当前来源：<b>{{ coverSourceText }}</b>
               </div>
               <div class="earc-media-cover-actions">
-                <button class="sm primary" :disabled="mediaBusy" @click="pickCover">
+                <button class="sm primary" :disabled="mediaBusy" @click="pasteCoverFromClipboard">
+                  📋 粘贴剪贴板封面
+                </button>
+                <button class="sm" :disabled="mediaBusy" @click="pickCover">
                   更换本地封面
                 </button>
                 <button class="sm danger" :disabled="!coverSrc || mediaBusy" @click="clearCover">
@@ -2982,9 +3091,14 @@ async function requestClose() {
             <label class="earc-label" style="margin: 0;">
               样本预览图（{{ metaDraft.samples.length }} 张）
             </label>
-            <button class="sm primary" :disabled="mediaBusy" @click="addSampleImage">
-              ＋ 添加本地图片
-            </button>
+            <div style="display: flex; gap: 6px;">
+              <button class="sm" :disabled="mediaBusy" @click="pasteSampleFromClipboard">
+                📋 粘贴图片
+              </button>
+              <button class="sm primary" :disabled="mediaBusy" @click="addSampleImage">
+                ＋ 添加本地图片
+              </button>
+            </div>
           </div>
 
           <div class="earc-sample-grid">

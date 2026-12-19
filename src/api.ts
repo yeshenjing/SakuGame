@@ -296,6 +296,14 @@ export const api = {
     invoke<void>("update_game_metadata", { gameId, patch }),
   importGameMetaImage: (gameId: number, sourcePath: string, kind: MetaImageKind) =>
     invoke<string>("import_game_meta_image", { gameId, sourcePath, kind }),
+  importGameMetaImageBytes: (
+    gameId: number,
+    bytes: number[],
+    ext: string,
+    kind: MetaImageKind,
+  ) => invoke<string>("import_game_meta_image_bytes", { gameId, bytes, ext, kind }),
+  importGameMetaImageFromClipboard: (gameId: number, kind: MetaImageKind) =>
+    invoke<string>("import_game_meta_image_from_clipboard", { gameId, kind }),
   /**
    * v0.6.0 v2：保存「我的随笔」——只写 `games.user_notes_json`，绝不触碰在线元数据
    * （未下载过元数据的档案同样可保存）；落库后后端清理未被引用的孤立配图。

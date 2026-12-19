@@ -1830,6 +1830,133 @@ pub fn import_meta_image(
     Ok(dest.to_string_lossy().to_string())
 }
 
+/// 将内存图片字节（如剪贴板截图）直接落盘到 SakuMeta 对应目录，返回绝对路径。
+pub fn import_meta_image_bytes(
+    repo_id: i64,
+    game_uuid: &str,
+    bytes: &[u8],
+    ext: &str,
+    kind: MetaImageKind,
+) -> AppResult<String> {
+    if bytes.is_empty() {
+        return Err(AppError::InvalidInput("图片数据为空".into()));
+    }
+    if bytes.len() > 32 * 1024 * 1024 {
+        return Err(AppError::InvalidInput("图片过大（最大支持 32 MB）".into()));
+    }
+    let mut norm_ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    if norm_ext.is_empty() {
+        norm_ext = "png".into();
+    } else if norm_ext == "jpeg" {
+        norm_ext = "jpg".into();
+    }
+    if !DETAIL_IMAGE_EXTS.contains(&norm_ext.as_str()) {
+        return Err(AppError::InvalidInput(format!(
+            "不支持的图片格式：{norm_ext}（仅支持 jpg / png / webp / gif / bmp）"
+        )));
+    }
+    let meta_dir = game_meta_dir(repo_id, game_uuid)?;
+    let (dir, name) = match kind {
+        MetaImageKind::Cover => (meta_dir.clone(), format!("cover.{norm_ext}")),
+        MetaImageKind::Sample => (
+            meta_dir.join(SAMPLE_IMAGE_DIR),
+            format!("imp_{}.{norm_ext}", uuid::Uuid::new_v4()),
+        ),
+        MetaImageKind::Detail => (
+            meta_dir.join(DETAIL_IMAGE_DIR),
+            format!("{}.{norm_ext}", uuid::Uuid::new_v4()),
+        ),
+    };
+    fs::create_dir_all(scanner::extend_path(&dir))?;
+    let dest = dir.join(name);
+    if dest.exists() {
+        let _ = fs::remove_file(scanner::extend_path(&dest));
+    }
+    fs::write(scanner::extend_path(&dest), bytes)?;
+    Ok(dest.to_string_lossy().to_string())
+}
+
+/// 从 Windows 系统剪贴板直接读取截图（位图）或复制的图片文件并导入到 SakuMeta 目录。
+#[cfg(windows)]
+pub fn import_meta_image_from_clipboard(
+    repo_id: i64,
+    game_uuid: &str,
+    kind: MetaImageKind,
+) -> AppResult<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let meta_dir = game_meta_dir(repo_id, game_uuid)?;
+    let (dir, name) = match kind {
+        MetaImageKind::Cover => (meta_dir.clone(), "cover.png".to_string()),
+        MetaImageKind::Sample => (
+            meta_dir.join(SAMPLE_IMAGE_DIR),
+            format!("imp_{}.png", uuid::Uuid::new_v4()),
+        ),
+        MetaImageKind::Detail => (
+            meta_dir.join(DETAIL_IMAGE_DIR),
+            format!("{}.png", uuid::Uuid::new_v4()),
+        ),
+    };
+    fs::create_dir_all(scanner::extend_path(&dir))?;
+    let dest = dir.join(&name);
+
+    let script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$dest = $env:SAKU_CLIP_DEST
+if ([System.Windows.Forms.Clipboard]::ContainsImage()) {
+  $img = [System.Windows.Forms.Clipboard]::GetImage()
+  if ($null -ne $img) {
+    $img.Save($dest, [System.Drawing.Imaging.ImageFormat]::Png)
+    $img.Dispose()
+    Write-Output "SAVED"
+    exit 0
+  }
+}
+if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {
+  $files = [System.Windows.Forms.Clipboard]::GetFileDropList()
+  foreach ($f in $files) {
+    if ($f -match '\.(jpg|jpeg|png|webp|gif|bmp)$' -and (Test-Path -LiteralPath $f -PathType Leaf)) {
+      Write-Output ("FILE:" + $f)
+      exit 0
+    }
+  }
+}
+Write-Output "EMPTY"
+"#;
+
+    let out = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+        .env("SAKU_CLIP_DEST", &dest)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| AppError::Internal(format!("读取系统剪贴板失败：{e}")))?;
+
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if stdout == "SAVED" && dest.is_file() {
+        return Ok(dest.to_string_lossy().to_string());
+    }
+    if let Some(src_path) = stdout.strip_prefix("FILE:") {
+        let src_trimmed = src_path.trim();
+        if !src_trimmed.is_empty() {
+            return import_meta_image(repo_id, game_uuid, Path::new(src_trimmed), kind);
+        }
+    }
+    Err(AppError::InvalidInput(
+        "剪贴板中没有图片，请先截图（Win+Shift+S）或复制图片后再试".into(),
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn import_meta_image_from_clipboard(
+    _repo_id: i64,
+    _game_uuid: &str,
+    _kind: MetaImageKind,
+) -> AppResult<String> {
+    Err(AppError::InvalidInput("当前平台暂不支持系统剪贴板直读".into()))
+}
+
 /// 将媒体路径归一化为可比对的白名单键（剥离 Windows `\\?\` / `\\?\UNC\` 长路径前缀并统一大小写与分隔符）。
 pub(crate) fn normalize_media_path_key(p: &str) -> String {
     #[cfg(windows)]
