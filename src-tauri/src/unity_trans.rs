@@ -900,14 +900,18 @@ fn update_config_text(existing: &str, updates: &[(&str, &str, String)]) -> Strin
         let Some((raw_key, _)) = trimmed.split_once('=') else {
             continue;
         };
-        let key = raw_key.trim();
+        let key = raw_key.trim().to_string();
+        let mut updated_line: Option<String> = None;
         for (index, (section, update_key, value)) in updates.iter().enumerate() {
             if current_section.eq_ignore_ascii_case(section)
                 && key.eq_ignore_ascii_case(update_key)
             {
-                *line = format!("{}={}", update_key, value);
+                updated_line = Some(format!("{}={}", update_key, value));
                 used[index] = true;
             }
+        }
+        if let Some(new_line) = updated_line {
+            *line = new_line;
         }
     }
 
