@@ -15,6 +15,8 @@ const emit = defineEmits<{
   toggleSelect: [id: number];
   /** v0.6.0 v3：快捷下载元数据（未获取档案的封面右下角按钮） */
   downloadMeta: [id: number];
+  /** 卡片快捷编辑档案（原地打开编辑弹窗，不跳转详情页） */
+  edit: [id: number];
 }>();
 
 const tagsBoxEl = ref<HTMLElement | null>(null);
@@ -113,20 +115,33 @@ function open() {
       </span>
       <span v-if="game.version_count > 1" class="version-badge">{{ game.version_count }} 版本</span>
       <span v-if="missing" class="missing-badge">路径缺失</span>
-      <!-- v0.6.0 v3：未获取档案的快捷下载入口（多选模式 / 缺失档案隐藏；点击不冒泡到卡片） -->
-      <button
-        v-if="!game.meta_fetched && !selectable && !missing"
-        type="button"
-        class="card-meta-dl-btn"
-        title="下载元数据"
-        @click.stop="emit('downloadMeta', game.id)"
-      >
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <path d="M12 3v11" />
-          <path d="m7 9 5 5 5-5" />
-          <path d="M4 19h16" />
-        </svg>
-      </button>
+      <!-- 封面右下角悬停快捷按钮区（多选模式 / 缺失档案隐藏；点击不冒泡到卡片） -->
+      <div v-if="!selectable && !missing" class="card-quick-actions">
+        <button
+          type="button"
+          class="card-quick-btn card-edit-btn"
+          title="编辑档案（标题 / 编号 / 标签）"
+          @click.stop="emit('edit', game.id)"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 20h9" />
+            <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
+          </svg>
+        </button>
+        <button
+          v-if="!game.meta_fetched"
+          type="button"
+          class="card-quick-btn card-meta-dl-btn"
+          title="下载元数据"
+          @click.stop="emit('downloadMeta', game.id)"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 3v11" />
+            <path d="m7 9 5 5 5-5" />
+            <path d="M4 19h16" />
+          </svg>
+        </button>
+      </div>
     </div>
 
     <div class="card-body">

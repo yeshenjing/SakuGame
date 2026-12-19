@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { api, errorText } from "../api";
+import EditArchiveDialog from "../components/EditArchiveDialog.vue";
 import GameCard from "../components/GameCard.vue";
 import HomeFilterPanel from "../components/HomeFilterPanel.vue";
 import HomeSearchBar from "../components/HomeSearchBar.vue";
@@ -29,7 +31,7 @@ import {
   saveDrillOrigin,
   setContainerScrollTop,
 } from "../scrollMemory";
-import type { CollectionRow, GameRow, HomeScope, RepositoryRow } from "../types";
+import type { CollectionRow, GameDetail, GameRow, HomeScope, RepositoryRow } from "../types";
 
 const props = defineProps<{
   /** 全库档案（由 App.vue 统一拉取，这里不再自行查库） */
@@ -183,6 +185,53 @@ function onMetaDialogClose() {
   emit("refreshGames");
 }
 
+// ---------------------------------------------------------------------------
+// 卡片快捷编辑档案（在主页原地弹出 EditArchiveDialog，不跳页、不丢滚动位置）
+// ---------------------------------------------------------------------------
+
+const editOpen = ref(false);
+const editDetail = ref<GameDetail | null>(null);
+let editReqSeq = 0;
+
+async function onQuickEdit(id: number) {
+  const seq = ++editReqSeq;
+  try {
+    const detail = await api.getGame(id);
+    if (seq !== editReqSeq) return;
+    editDetail.value = detail;
+    editOpen.value = true;
+  } catch (e) {
+    if (seq !== editReqSeq) return;
+    emit("toast", errorText(e), true);
+  }
+}
+
+function onEditClose() {
+  editOpen.value = false;
+  editDetail.value = null;
+}
+
+function onEditSaved(message: string) {
+  editOpen.value = false;
+  editDetail.value = null;
+  emit("toast", message);
+  emit("refreshGames");
+}
+
+async function onEditRefresh() {
+  emit("refreshGames");
+  const currentId = editDetail.value?.id;
+  if (!currentId) return;
+  try {
+    const fresh = await api.getGame(currentId);
+    if (editOpen.value && editDetail.value?.id === currentId) {
+      editDetail.value = fresh;
+    }
+  } catch {
+    // 静默忽略，关闭弹窗后列表仍保持最新
+  }
+}
+
 // 路径 B（同实例切换：已在主页时侧栏平级切换 scope）→ 置顶
 watch(
   () => props.scope,
@@ -254,6 +303,7 @@ onUnmounted(() => {
           @open="onOpenCard"
           @toggle-select="toggleGameSelection"
           @download-meta="onQuickDownloadMeta"
+          @edit="onQuickEdit"
         />
       </div>
     </div>
@@ -268,6 +318,19 @@ onUnmounted(() => {
       @close="onMetaDialogClose"
       @saved="onMetaDialogSaved"
       @toast="(text, error) => emit('toast', text, error)"
+    />
+
+    <!-- 卡片快捷编辑档案弹窗 -->
+    <EditArchiveDialog
+      v-if="editOpen && editDetail"
+      :open="true"
+      :detail="editDetail"
+      :collections="collections ?? []"
+      @close="onEditClose"
+      @saved="onEditSaved"
+      @refresh="onEditRefresh"
+      @toast="(text, error) => emit('toast', text, error)"
+      @collections-changed="emit('collectionsChanged')"
     />
   </div>
 </template>

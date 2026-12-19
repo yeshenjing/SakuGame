@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref } from "vue";
+import { api, errorText } from "../api";
+import EditArchiveDialog from "../components/EditArchiveDialog.vue";
 import GameCard from "../components/GameCard.vue";
 import { askConfirm } from "../confirm";
-import type { GameRow } from "../types";
+import type { CollectionRow, GameDetail, GameRow } from "../types";
 import {
   VIEW_HISTORY_LIMIT,
   clearViewHistory,
@@ -12,12 +14,15 @@ import {
 
 const props = defineProps<{
   games: GameRow[];
+  collections?: CollectionRow[];
   loading: boolean;
 }>();
 
 const emit = defineEmits<{
   open: [id: number];
   toast: [text: string, error?: boolean];
+  refreshGames: [];
+  collectionsChanged: [];
 }>();
 
 interface ResolvedHistoryItem {
@@ -117,6 +122,42 @@ async function onClearAll() {
   clearViewHistory();
   emit("toast", "已清空浏览历史");
 }
+
+const editOpen = ref(false);
+const editDetail = ref<GameDetail | null>(null);
+let editReqSeq = 0;
+
+async function onQuickEdit(id: number) {
+  const seq = ++editReqSeq;
+  try {
+    const detail = await api.getGame(id);
+    if (seq !== editReqSeq) return;
+    editDetail.value = detail;
+    editOpen.value = true;
+  } catch (e) {
+    if (seq !== editReqSeq) return;
+    emit("toast", errorText(e), true);
+  }
+}
+
+function onEditSaved(message: string) {
+  editOpen.value = false;
+  editDetail.value = null;
+  emit("toast", message);
+  emit("refreshGames");
+}
+
+async function onEditRefresh() {
+  emit("refreshGames");
+  const currentId = editDetail.value?.id;
+  if (!currentId) return;
+  try {
+    const fresh = await api.getGame(currentId);
+    if (editOpen.value && editDetail.value?.id === currentId) {
+      editDetail.value = fresh;
+    }
+  } catch {}
+}
 </script>
 
 <template>
@@ -165,11 +206,23 @@ async function onClearAll() {
                 ×
               </button>
             </div>
-            <GameCard :game="item.game" @open="(id) => emit('open', id)" />
+            <GameCard :game="item.game" @open="(id) => emit('open', id)" @edit="onQuickEdit" />
           </div>
         </div>
       </section>
     </div>
+
+    <EditArchiveDialog
+      v-if="editOpen && editDetail"
+      :open="true"
+      :detail="editDetail"
+      :collections="collections ?? []"
+      @close="editOpen = false; editDetail = null"
+      @saved="onEditSaved"
+      @refresh="onEditRefresh"
+      @toast="(text, error) => emit('toast', text, error)"
+      @collections-changed="emit('collectionsChanged')"
+    />
   </div>
 </template>
 

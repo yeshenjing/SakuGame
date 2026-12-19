@@ -432,9 +432,12 @@ onUnmounted(() => {
       <HistoryView
         v-else-if="view === 'history'"
         :games="games"
+        :collections="collections"
         :loading="loading"
         @open="(id) => openGame(id, 'history')"
         @toast="showToast"
+        @refresh-games="refreshGames"
+        @collections-changed="reloadCollections"
       />
       <WordCloudView
         v-else-if="view === 'wordcloud'"
