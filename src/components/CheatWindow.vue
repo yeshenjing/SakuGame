@@ -71,7 +71,7 @@ const theme = ref<"teal" | "dark">(
   localStorage.getItem("saku_cheat_theme") === "dark" ? "dark" : "teal",
 );
 const pinned = ref(true);
-const compact = ref(false);
+const compact = ref(window.innerHeight < 120);
 const activeTab = ref<TabKey>("home");
 const snapshot = ref<LiveCheatSnapshot | null>(null);
 const toast = ref("");
