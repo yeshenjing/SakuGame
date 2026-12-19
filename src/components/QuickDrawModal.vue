@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref, watch } from "vue";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { api, errorText, formatBytes } from "../api";
+import { errorText, formatBytes } from "../api";
 import { classifyTagDimension, playStatusLabel } from "../libraryEnhancements";
 import { launchGameWithRuntimeCheck } from "../runtimeGuard";
 import type { GameRow } from "../types";
