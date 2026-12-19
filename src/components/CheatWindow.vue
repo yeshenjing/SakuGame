@@ -1614,9 +1614,11 @@ onBeforeUnmount(() => {
   --btn-active-fg: #ffffff;
   --btn-lock-bg: #f59e0b;
   --btn-lock-fg: #141c24;
-  --input-bg: #d6e2e7;
-  --input-fg: #10212b;
-  --input-border: #7d9aa7;
+  --input-bg: rgba(7, 50, 62, 0.72);
+  --input-focus-bg: rgba(5, 38, 48, 0.9);
+  --input-fg: #eef8fb;
+  --input-border: rgba(154, 224, 240, 0.42);
+  --input-placeholder: rgba(188, 224, 234, 0.65);
   --panel-bg: rgba(7, 52, 65, 0.45);
   --panel-border: rgba(255, 255, 255, 0.22);
   --table-head-bg: rgba(6, 44, 56, 0.78);
@@ -1646,9 +1648,11 @@ onBeforeUnmount(() => {
   --btn-active-fg: #ffffff;
   --btn-lock-bg: #d97706;
   --btn-lock-fg: #ffffff;
-  --input-bg: #121923;
+  --input-bg: #1d2736;
+  --input-focus-bg: #233043;
   --input-fg: #eef4fc;
-  --input-border: #3c4d68;
+  --input-border: #3a4d68;
+  --input-placeholder: #7f95b3;
   --panel-bg: rgba(255, 255, 255, 0.04);
   --panel-border: rgba(255, 255, 255, 0.12);
   --table-head-bg: #1a2330;
@@ -1986,19 +1990,25 @@ onBeforeUnmount(() => {
   font-weight: 700;
 }
 
-.mt-input {
+.mt-window input.mt-input {
   height: 24px;
-  padding: 0 6px;
+  padding: 0 7px;
   font-size: 12px;
   background: var(--input-bg);
   color: var(--input-fg);
   border: 1px solid var(--input-border);
-  border-radius: 3px;
+  border-radius: 4px;
   box-sizing: border-box;
   outline: none;
+  transition: background-color 0.12s, border-color 0.12s;
 }
 
-.mt-input:focus {
+.mt-window input.mt-input::placeholder {
+  color: var(--input-placeholder);
+}
+
+.mt-window input.mt-input:focus {
+  background: var(--input-focus-bg);
   border-color: var(--accent);
 }
 
@@ -2406,17 +2416,22 @@ onBeforeUnmount(() => {
   word-break: break-all;
 }
 
-.js-input {
+.mt-window textarea.js-input {
   width: 100%;
   resize: vertical;
   padding: 6px 8px;
   background: var(--input-bg);
   color: var(--input-fg);
   border: 1px solid var(--input-border);
-  border-radius: 3px;
+  border-radius: 4px;
   font-size: 12px;
   box-sizing: border-box;
   outline: none;
+}
+
+.mt-window textarea.js-input:focus {
+  background: var(--input-focus-bg);
+  border-color: var(--accent);
 }
 
 .js-output {
