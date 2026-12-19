@@ -642,9 +642,15 @@ pub fn prepare_for_launch(
         return;
     }
     bridge.set_active_game(game_id, game_title.to_string(), engine.engine.to_string(), &cfg);
-    if let Err(err) = open_overlay_window(app, cfg.start_collapsed) {
-        crate::logger::warn("cheat", &format!("弹出独立修改器窗口失败: {err}"));
-    }
+    // On Windows WebView2, WebviewWindowBuilder::build() must NOT run synchronously inside a
+    // sync Tauri command handler or it deadlocks the UI message loop. Spawn off-thread.
+    let app_clone = app.clone();
+    let start_collapsed = cfg.start_collapsed;
+    std::thread::spawn(move || {
+        if let Err(err) = open_overlay_window(&app_clone, start_collapsed) {
+            crate::logger::warn("cheat", &format!("弹出独立修改器窗口失败: {err}"));
+        }
+    });
 }
 
 pub fn status(db: &Db, root: &Path) -> AppResult<CheatStatus> {

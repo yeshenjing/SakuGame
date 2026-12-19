@@ -6249,15 +6249,21 @@ pub fn cheat_save_config(
 }
 
 #[tauri::command]
-pub fn cheat_open_window(app: AppHandle, state: State<'_, AppState>) -> AppResult<()> {
+pub async fn cheat_open_window(app: AppHandle, state: State<'_, AppState>) -> AppResult<()> {
     let cfg = cheat::load_config(&state.db)?;
     let _ = state.cheat.ensure_started();
-    cheat::open_overlay_window(&app, cfg.start_collapsed)
+    tauri::async_runtime::spawn_blocking(move || {
+        cheat::open_overlay_window(&app, cfg.start_collapsed)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("打开独立修改器窗口失败：{e}")))?
 }
 
 #[tauri::command]
-pub fn cheat_set_window_compact(app: AppHandle, compact: bool) -> AppResult<()> {
-    cheat::set_overlay_compact(&app, compact)
+pub async fn cheat_set_window_compact(app: AppHandle, compact: bool) -> AppResult<()> {
+    tauri::async_runtime::spawn_blocking(move || cheat::set_overlay_compact(&app, compact))
+        .await
+        .map_err(|e| AppError::Internal(format!("调整修改器窗口大小失败：{e}")))?
 }
 
 #[tauri::command]
