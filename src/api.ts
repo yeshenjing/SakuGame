@@ -11,6 +11,7 @@ import type {
   BlocklistRow,
   CacheConfig,
   CacheUsage,
+  CheatBackupResult,
   CheatConfig,
   CheatStatus,
   CollectionRow,
@@ -425,6 +426,9 @@ export const api = {
   cheatLiveState: () => invoke<LiveCheatSnapshot>("cheat_live_state"),
   cheatSendCommand: (command: Record<string, unknown>) =>
     invoke<void>("cheat_send_command", { command }),
+  cheatBackupSaves: () => invoke<CheatBackupResult>("cheat_backup_saves"),
+  cheatOpenSaveDir: (backups: boolean) =>
+    invoke<void>("cheat_open_save_dir", { backups }),
 };
 
 export function onScanProgress(cb: (p: ScanProgress) => void): Promise<UnlistenFn> {

@@ -6279,6 +6279,43 @@ pub fn cheat_send_command(
     state.cheat.enqueue_command(command)
 }
 
+#[tauri::command]
+pub fn cheat_backup_saves(state: State<'_, AppState>) -> AppResult<cheat::CheatBackupResult> {
+    let root = state
+        .cheat
+        .active_game_root()
+        .ok_or_else(|| AppError::InvalidInput("当前尚未关联运行中的游戏目录".into()))?;
+    cheat::backup_saves(&root)
+}
+
+#[tauri::command]
+pub fn cheat_open_save_dir(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    backups: bool,
+) -> AppResult<()> {
+    let root = state
+        .cheat
+        .active_game_root()
+        .ok_or_else(|| AppError::InvalidInput("当前尚未关联运行中的游戏目录".into()))?;
+    let dir = if backups {
+        let d = cheat::save_backup_root(&root);
+        let _ = std::fs::create_dir_all(&d);
+        d
+    } else {
+        let d = cheat::detect_save_dir(&root)
+            .ok_or_else(|| AppError::InvalidInput("未检测到游戏存档目录".into()))?;
+        if !d.is_dir() {
+            return Err(AppError::InvalidInput(format!(
+                "当前游戏尚未生成存档目录：{}",
+                d.display()
+            )));
+        }
+        d
+    };
+    open_dir(&app, &dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

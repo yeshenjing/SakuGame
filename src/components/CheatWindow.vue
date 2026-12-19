@@ -1,211 +1,530 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { api } from "../api";
-import type { LiveCheatSnapshot } from "../types";
+import { api, errorText } from "../api";
+import type { LiveCheatActor, LiveCheatSnapshot } from "../types";
 
-const SPEED_OPTIONS = [2, 3, 5, 10];
-const PARAM_LABELS = ["最大HP", "最大MP", "攻击", "防御", "魔法", "魔防", "敏捷", "幸运"];
+type TabKey =
+  | "home"
+  | "items"
+  | "armors"
+  | "weapons"
+  | "switches"
+  | "variables"
+  | "actors"
+  | "maps"
+  | "commonEvents"
+  | "locks"
+  | "debug";
 
+const TABS: Array<{ key: TabKey; label: string }> = [
+  { key: "home", label: "主页" },
+  { key: "items", label: "物品" },
+  { key: "armors", label: "防具" },
+  { key: "weapons", label: "武器" },
+  { key: "switches", label: "开关" },
+  { key: "variables", label: "变量" },
+  { key: "actors", label: "角色" },
+  { key: "maps", label: "地图" },
+  { key: "commonEvents", label: "公共事件" },
+  { key: "locks", label: "数据锁定" },
+  { key: "debug", label: "调试" },
+];
+
+const PARAM_NAMES = ["最大HP", "最大MP", "攻击力", "防御力", "魔法攻击", "魔法防御", "敏捷度", "幸运"];
+const SCENE_BUTTONS: Array<{ key: string; label: string }> = [
+  { key: "Status", label: "状态" },
+  { key: "Equip", label: "装备" },
+  { key: "Skill", label: "技能" },
+  { key: "Item", label: "物品" },
+  { key: "Menu", label: "菜单" },
+  { key: "Load", label: "读取" },
+  { key: "Save", label: "保存" },
+  { key: "Options", label: "设置" },
+  { key: "Debug", label: "调试" },
+  { key: "Pop", label: "弹出场景" },
+];
+const FIX_BUTTONS: Array<{ cmd: string; label: string }> = [
+  { cmd: "clearPictures", label: "清除所有图片" },
+  { cmd: "clearCurrentEvent", label: "清除当前事件" },
+  { cmd: "clearMoveRoute", label: "清除移动路径" },
+  { cmd: "closeAllWindows", label: "关闭所有窗口" },
+  { cmd: "gotoTitle", label: "转至标题" },
+  { cmd: "gotoMap", label: "转至地图" },
+  { cmd: "fadeInScreen", label: "淡入屏幕" },
+  { cmd: "fixErrorFreeze", label: "修复报错后卡死" },
+];
+const BATTLE_BUTTONS: Array<{ cmd: string; label: string }> = [
+  { cmd: "winBattle", label: "胜利" },
+  { cmd: "escapeBattle", label: "逃跑" },
+  { cmd: "enemiesHp1", label: "敌人Hp: 1" },
+  { cmd: "enemiesHpMax", label: "敌人Hp: Max" },
+  { cmd: "healAll", label: "恢复队伍" },
+  { cmd: "partyHp1", label: "队伍Hp: 1" },
+  { cmd: "loseBattle", label: "失败" },
+  { cmd: "partyHp0", label: "队伍Hp: 0" },
+];
+
+const appWin = getCurrentWindow();
+
+const theme = ref<"teal" | "dark">(
+  localStorage.getItem("saku_cheat_theme") === "dark" ? "dark" : "teal",
+);
+const pinned = ref(true);
 const compact = ref(false);
-const activeTab = ref<"quick" | "stats" | "items" | "flags">("quick");
-const snap = ref<LiveCheatSnapshot | null>(null);
-const toastText = ref("");
+const activeTab = ref<TabKey>("home");
+const snapshot = ref<LiveCheatSnapshot | null>(null);
+const toast = ref("");
 let toastTimer: number | null = null;
 let lastToastSeq = 0;
-let pollTimer: number | null = null;
-let reqSeq = 1;
 
-// Stats tab state
-const goldDraft = ref("0");
-const goldEditing = ref(false);
-const selectedActorId = ref<number>(0);
-const levelDraft = ref("1");
+// Home inline numeric inputs (only sync when unfocused)
+const goldInput = ref("0");
+const goldFocused = ref(false);
+const hpLockValInput = ref("9999");
+const mpLockValInput = ref("9999");
+const tpLockValInput = ref("100");
+const speedRateInput = ref("3");
+const moveSpeedInput = ref("0");
+const expRateInput = ref("1");
+const fontOffsetInput = ref("0");
 
-// Items tab state
-const itemSubTab = ref<"items" | "weapons" | "armors">("items");
-const itemQuery = ref("");
+// Items / Armors / Weapons tab state
+const itemSearch = ref("");
+const itemOwnedOnly = ref(false);
+const itemRows = ref<Array<{ id: number; name: string; count: number; price: number; desc: string }>>([]);
 const itemTotal = ref(0);
-const itemRows = ref<Array<{ id: number; name: string; count?: number }>>([]);
+const itemDraft = ref<Record<number, string>>({});
 
-// Flags tab state
-const flagSubTab = ref<"switches" | "variables">("switches");
-const flagQuery = ref("");
+// Switches / Variables tab state
+const flagSearch = ref("");
 const flagNonZeroOnly = ref(false);
+const flagRows = ref<Array<{ id: number; name: string; value: unknown; locked: boolean }>>([]);
 const flagTotal = ref(0);
-const flagRows = ref<Array<{ id: number; name: string; value?: unknown }>>([]);
-const varDrafts = ref<Record<number, string>>({});
+const varDraft = ref<Record<number, string>>({});
+
+// Actors tab state
+const selectedActorId = ref<number>(1);
+const levelInput = ref("1");
+const expInput = ref("0");
+const paramDraft = ref<Record<number, string>>({});
+
+// Maps tab state
+const mapSearch = ref("");
+const mapRows = ref<Array<{ id: number; name: string; parent_id: number }>>([]);
+const mapTotal = ref(0);
+const mapEvents = ref<Array<{ id: number; name: string; x: number; y: number }>>([]);
+const tpMapId = ref("1");
+const tpX = ref("1");
+const tpY = ref("1");
+
+// Common Events tab state
+const ceSearch = ref("");
+const ceRows = ref<Array<{ id: number; name: string; trigger: number; switch_id: number }>>([]);
+const ceTotal = ref(0);
+
+// Debug tab state
+const eventInfo = ref<Record<string, unknown> | null>(null);
+const jsCode = ref("$gameParty.gold()");
+const jsOutput = ref("");
+const jsOk = ref(true);
+
+let reqSeq = 1;
+let lastProcessedReqId = 0;
+let pollTimer: number | null = null;
 
 function showToast(msg: string) {
-  toastText.value = msg;
+  toast.value = msg;
   if (toastTimer !== null) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => {
-    toastText.value = "";
-  }, 1800);
+    toast.value = "";
+    toastTimer = null;
+  }, 2400);
 }
 
-const speedBadgeText = computed(() => {
-  const s = snap.value;
-  if (!s) return "Ctrl 3x";
-  if (s.active_speed > 1) return `⚡${s.active_speed}x`;
-  if (s.toggles.ctrlSpeedup) return `Ctrl ${s.toggles.speedRate || 3}x`;
-  return "1x";
+const activeTabLabel = computed(() => TABS.find((t) => t.key === activeTab.value)?.label ?? "主页");
+const connected = computed(() => !!snapshot.value?.connected);
+const ready = computed(() => !!snapshot.value?.ready);
+const activeSpeed = computed(() => snapshot.value?.active_speed ?? 1);
+const gameTitle = computed(() => snapshot.value?.game_title || "等待 RPG Maker MV/MZ 游戏接入");
+const toggles = computed(() => snapshot.value?.toggles ?? null);
+const actors = computed<LiveCheatActor[]>(() => snapshot.value?.actors ?? []);
+const locks = computed(
+  () => snapshot.value?.locks ?? { gold: null, switches: [], variables: [] },
+);
+const totalLockCount = computed(() => {
+  let n = 0;
+  if (toggles.value?.hpLock) n++;
+  if (toggles.value?.mpLock) n++;
+  if (toggles.value?.tpLock) n++;
+  if (locks.value.gold !== null && locks.value.gold !== undefined) n++;
+  n += (locks.value.switches?.length ?? 0) + (locks.value.variables?.length ?? 0);
+  return n;
 });
 
-const speedActive = computed(() => (snap.value?.active_speed ?? 1) > 1);
-
-const currentActor = computed(() => {
-  const actors = snap.value?.actors ?? [];
-  if (actors.length === 0) return null;
-  const found = actors.find((a) => a.id === selectedActorId.value);
-  return found ?? actors.find((a) => a.in_party) ?? actors[0];
+const selectedActor = computed<LiveCheatActor | null>(() => {
+  if (!actors.value.length) return null;
+  return actors.value.find((a) => a.id === selectedActorId.value) ?? actors.value[0];
 });
 
-watch(currentActor, (a) => {
-  if (a) {
-    selectedActorId.value = a.id;
-    levelDraft.value = String(a.level);
-  }
+watch(selectedActor, (a) => {
+  if (!a) return;
+  selectedActorId.value = a.id;
+  levelInput.value = String(a.level);
+  expInput.value = String(a.exp ?? 0);
+  const pd: Record<number, string> = {};
+  (a.params || []).forEach((v, idx) => {
+    pd[idx] = String(v);
+  });
+  paramDraft.value = pd;
 });
 
-async function sendCmd(cmd: Record<string, unknown>, feedback?: string) {
+async function sendCmd(cmd: Record<string, unknown>) {
   try {
     await api.cheatSendCommand(cmd);
-    if (feedback) showToast(feedback);
-  } catch (e) {
-    showToast(`指令发送失败: ${String(e)}`);
+  } catch (err) {
+    showToast(errorText(err));
   }
 }
 
-async function setToggle(key: string, value: boolean | number) {
-  if (snap.value) {
-    (snap.value.toggles as unknown as Record<string, unknown>)[key] = value;
-  }
-  await sendCmd({ type: "setToggle", key, value });
+function setToggle(key: string, value: unknown) {
+  void sendCmd({ type: "setToggle", key, value });
 }
 
-async function requestItems() {
-  if (!snap.value?.ready) return;
-  const id = ++reqSeq;
-  await sendCmd({
+function requestItems(subTab: "items" | "armors" | "weapons") {
+  const rid = ++reqSeq;
+  void sendCmd({
     type: "queryItems",
-    reqId: id,
-    subTab: itemSubTab.value,
-    query: itemQuery.value,
+    reqId: rid,
+    subTab,
+    query: itemSearch.value,
+    ownedOnly: itemOwnedOnly.value,
   });
 }
 
-async function requestFlags() {
-  if (!snap.value?.ready) return;
-  const id = ++reqSeq;
-  await sendCmd({
+function requestFlags(subTab: "switches" | "variables") {
+  const rid = ++reqSeq;
+  void sendCmd({
     type: "queryFlags",
-    reqId: id,
-    subTab: flagSubTab.value,
-    query: flagQuery.value,
+    reqId: rid,
+    subTab,
+    query: flagSearch.value,
     nonZeroOnly: flagNonZeroOnly.value,
   });
 }
 
-watch([activeTab, itemSubTab, itemQuery], () => {
-  if (activeTab.value === "items") void requestItems();
+function requestMaps() {
+  const rid = ++reqSeq;
+  void sendCmd({ type: "queryMaps", reqId: rid, query: mapSearch.value });
+}
+
+function requestCommonEvents() {
+  const rid = ++reqSeq;
+  void sendCmd({ type: "queryCommonEvents", reqId: rid, query: ceSearch.value });
+}
+
+function inspectEvent(jumpToDebug = false) {
+  const rid = ++reqSeq;
+  void sendCmd({ type: "inspectCurrentEvent", reqId: rid });
+  if (jumpToDebug) activeTab.value = "debug";
+}
+
+function runJsEval() {
+  if (!jsCode.value.trim()) return;
+  const rid = ++reqSeq;
+  void sendCmd({ type: "evalJs", reqId: rid, code: jsCode.value });
+}
+
+watch(activeTab, (tab) => {
+  if (tab === "items" || tab === "armors" || tab === "weapons") {
+    itemSearch.value = "";
+    requestItems(tab);
+  } else if (tab === "switches" || tab === "variables") {
+    flagSearch.value = "";
+    requestFlags(tab);
+  } else if (tab === "maps") {
+    requestMaps();
+  } else if (tab === "commonEvents") {
+    requestCommonEvents();
+  } else if (tab === "debug") {
+    inspectEvent(false);
+  }
 });
 
-watch([activeTab, flagSubTab, flagQuery, flagNonZeroOnly], () => {
-  if (activeTab.value === "flags") void requestFlags();
-});
-
+let firstSyncDone = false;
 async function pollLive() {
   try {
-    const next = await api.cheatLiveState();
-    const becameReady = !snap.value?.ready && next.ready;
-    snap.value = next;
-    if (!goldEditing.value) {
-      goldDraft.value = String(next.gold ?? 0);
+    const snap = await api.cheatLiveState();
+    snapshot.value = snap;
+
+    if (!goldFocused.value) {
+      goldInput.value = String(snap.gold ?? 0);
     }
-    if (next.toast_seq > lastToastSeq && next.last_toast) {
-      lastToastSeq = next.toast_seq;
-      showToast(next.last_toast);
+    if (!firstSyncDone && snap.toggles) {
+      firstSyncDone = true;
+      hpLockValInput.value = String(snap.toggles.hpLockVal ?? 9999);
+      mpLockValInput.value = String(snap.toggles.mpLockVal ?? 9999);
+      tpLockValInput.value = String(snap.toggles.tpLockVal ?? 100);
+      speedRateInput.value = String(snap.toggles.speedRate ?? 3);
+      moveSpeedInput.value = String(snap.toggles.moveSpeedAdd ?? 0);
+      expRateInput.value = String(snap.toggles.expRate ?? 1);
+      fontOffsetInput.value = String(snap.toggles.fontSizeOffset ?? 0);
     }
-    if (next.query_result) {
-      if (next.query_result.kind === "items" && next.query_result.sub_tab === itemSubTab.value) {
-        itemTotal.value = next.query_result.total;
-        itemRows.value = next.query_result.rows;
-      } else if (next.query_result.kind === "flags" && next.query_result.sub_tab === flagSubTab.value) {
-        flagTotal.value = next.query_result.total;
-        flagRows.value = next.query_result.rows;
+
+    if (snap.toast_seq > lastToastSeq && snap.last_toast) {
+      lastToastSeq = snap.toast_seq;
+      showToast(snap.last_toast);
+    }
+
+    if (snap.query_result && snap.query_result.req_id > lastProcessedReqId) {
+      lastProcessedReqId = snap.query_result.req_id;
+      const qr = snap.query_result;
+      if (qr.kind === "items") {
+        itemTotal.value = qr.total;
+        itemRows.value = qr.rows.map((r) => ({
+          id: Number(r.id ?? 0),
+          name: String(r.name ?? ""),
+          count: Number(r.count ?? 0),
+          price: Number(r.price ?? 0),
+          desc: String(r.desc ?? ""),
+        }));
+        const d: Record<number, string> = {};
+        for (const r of itemRows.value) d[r.id] = String(r.count);
+        itemDraft.value = d;
+      } else if (qr.kind === "flags") {
+        flagTotal.value = qr.total;
+        flagRows.value = qr.rows.map((r) => ({
+          id: Number(r.id ?? 0),
+          name: String(r.name ?? ""),
+          value: r.value,
+          locked: !!r.locked,
+        }));
+        const vd: Record<number, string> = {};
+        for (const r of flagRows.value) vd[r.id] = String(r.value ?? 0);
+        varDraft.value = vd;
+      } else if (qr.kind === "maps") {
+        mapTotal.value = qr.total;
+        mapRows.value = qr.rows.map((r) => ({
+          id: Number(r.id ?? 0),
+          name: String(r.name ?? ""),
+          parent_id: Number(r.parent_id ?? 0),
+        }));
+        mapEvents.value = qr.map_events ?? [];
+        if (snap.map_id > 0) {
+          tpMapId.value = String(snap.map_id);
+          tpX.value = String(snap.player_x);
+          tpY.value = String(snap.player_y);
+        }
+      } else if (qr.kind === "commonEvents") {
+        ceTotal.value = qr.total;
+        ceRows.value = qr.rows.map((r) => ({
+          id: Number(r.id ?? 0),
+          name: String(r.name ?? ""),
+          trigger: Number(r.trigger ?? 0),
+          switch_id: Number(r.switch_id ?? 0),
+        }));
+      } else if (qr.kind === "eventInfo") {
+        eventInfo.value = qr.rows[0] ?? null;
+      } else if (qr.kind === "evalResult") {
+        const row = qr.rows[0] ?? {};
+        jsOk.value = !!row.ok;
+        jsOutput.value = String(row.output ?? "");
       }
     }
-    if (becameReady) {
-      if (activeTab.value === "items") void requestItems();
-      if (activeTab.value === "flags") void requestFlags();
-    }
   } catch {
-    // ignore transient poll error
+    // Ignore transient poll errors while closing
   }
 }
 
-async function toggleCompact(nextCompact: boolean) {
-  compact.value = nextCompact;
+// --- Window controls ---
+function toggleTheme() {
+  theme.value = theme.value === "teal" ? "dark" : "teal";
+  localStorage.setItem("saku_cheat_theme", theme.value);
+}
+
+async function togglePin() {
+  pinned.value = !pinned.value;
   try {
-    await api.cheatSetWindowCompact(nextCompact);
-  } catch {}
+    await appWin.setAlwaysOnTop(pinned.value);
+    showToast(pinned.value ? "已开启窗口置顶" : "已取消窗口置顶");
+  } catch (err) {
+    showToast(errorText(err));
+  }
+}
+
+async function toggleCompact() {
+  const next = !compact.value;
+  compact.value = next;
+  try {
+    await api.cheatSetWindowCompact(next);
+  } catch (err) {
+    showToast(errorText(err));
+  }
+}
+
+async function minimizeWindow() {
+  try {
+    await appWin.minimize();
+  } catch {
+    // ignore
+  }
 }
 
 async function closeWindow() {
   try {
-    await getCurrentWindow().close();
-  } catch {}
-}
-
-function setGold() {
-  const v = parseInt(goldDraft.value, 10);
-  if (Number.isFinite(v)) {
-    goldEditing.value = false;
-    void sendCmd({ type: "setGold", value: v });
+    await appWin.close();
+  } catch {
+    window.close();
   }
 }
 
-function setLevel() {
-  const a = currentActor.value;
-  const lv = parseInt(levelDraft.value, 10);
-  if (a && Number.isFinite(lv) && lv >= 1) {
-    void sendCmd({ type: "setActorLevel", actorId: a.id, level: lv });
-  }
+// --- Home & Backup actions ---
+function applyGold() {
+  const n = parseInt(goldInput.value, 10);
+  if (!Number.isFinite(n)) return;
+  void sendCmd({ type: "setGold", value: n });
 }
 
-async function gainItem(id: number, delta: number) {
-  await sendCmd({ type: "gainItem", subTab: itemSubTab.value, id, delta });
-  window.setTimeout(() => void requestItems(), 320);
-}
-
-async function gainAllFiltered() {
-  await sendCmd({
-    type: "gainAllFilteredItems",
-    subTab: itemSubTab.value,
-    query: itemQuery.value,
-    delta: 99,
+function toggleGoldLock() {
+  const locked = locks.value.gold !== null && locks.value.gold !== undefined;
+  const val = parseInt(goldInput.value, 10);
+  void sendCmd({
+    type: "setLock",
+    kind: "gold",
+    enabled: !locked,
+    value: Number.isFinite(val) ? val : snapshot.value?.gold ?? 0,
   });
-  window.setTimeout(() => void requestItems(), 380);
 }
 
-async function toggleSwitch(id: number, currentVal: unknown) {
-  await sendCmd({ type: "setSwitch", id, value: !currentVal });
-  window.setTimeout(() => void requestFlags(), 320);
+async function backupSavesNow() {
+  try {
+    const res = await api.cheatBackupSaves();
+    showToast(`已备份 ${res.file_count} 个存档文件`);
+  } catch (err) {
+    showToast(errorText(err));
+  }
 }
 
-async function applyVariable(id: number, fallback: unknown) {
-  const val = varDrafts.value[id] ?? String(fallback ?? 0);
-  await sendCmd({ type: "setVariable", id, value: val });
-  window.setTimeout(() => void requestFlags(), 320);
+async function openSaveDir(backups: boolean) {
+  try {
+    await api.cheatOpenSaveDir(backups);
+  } catch (err) {
+    showToast(errorText(err));
+  }
+}
+
+function applySpeedRate(rate?: number) {
+  const val = rate ?? parseInt(speedRateInput.value, 10);
+  if (!Number.isFinite(val)) return;
+  const clamped = Math.max(1, Math.min(20, val));
+  speedRateInput.value = String(clamped);
+  setToggle("speedRate", clamped);
+}
+
+// --- Item / Flag / Actor / Map helpers ---
+function currentItemSubTab(): "items" | "armors" | "weapons" {
+  if (activeTab.value === "armors" || activeTab.value === "weapons") return activeTab.value;
+  return "items";
+}
+
+function currentFlagSubTab(): "switches" | "variables" {
+  return activeTab.value === "variables" ? "variables" : "switches";
+}
+
+function clearItemCount(id: number) {
+  const sub = currentItemSubTab();
+  void sendCmd({ type: "setItemCount", subTab: sub, id, count: 0 });
+  window.setTimeout(() => requestItems(sub), 300);
+}
+
+function gainItem(id: number, delta: number) {
+  const sub = currentItemSubTab();
+  void sendCmd({ type: "gainItem", subTab: sub, id, delta });
+  window.setTimeout(() => requestItems(sub), 300);
+}
+
+function setItemCount(id: number) {
+  const sub = currentItemSubTab();
+  const count = parseInt(itemDraft.value[id] ?? "0", 10);
+  if (!Number.isFinite(count) || count < 0) return;
+  void sendCmd({ type: "setItemCount", subTab: sub, id, count });
+  window.setTimeout(() => requestItems(sub), 300);
+}
+
+function gainAllFilteredItems(delta: number) {
+  const sub = currentItemSubTab();
+  void sendCmd({ type: "gainAllFilteredItems", subTab: sub, query: itemSearch.value, delta });
+  window.setTimeout(() => requestItems(sub), 360);
+}
+
+function toggleSwitchVal(id: number, currentVal: unknown) {
+  void sendCmd({ type: "setSwitch", id, value: !currentVal });
+  window.setTimeout(() => requestFlags("switches"), 300);
+}
+
+function toggleSwitchLock(id: number, currentVal: unknown, currentlyLocked: boolean) {
+  void sendCmd({ type: "setLock", kind: "switch", id, enabled: !currentlyLocked, value: !!currentVal });
+  window.setTimeout(() => requestFlags("switches"), 300);
+}
+
+function applyVariableVal(id: number) {
+  void sendCmd({ type: "setVariable", id, value: varDraft.value[id] ?? "0" });
+  window.setTimeout(() => requestFlags("variables"), 300);
+}
+
+function toggleVariableLock(id: number, currentlyLocked: boolean) {
+  void sendCmd({
+    type: "setLock",
+    kind: "variable",
+    id,
+    enabled: !currentlyLocked,
+    value: varDraft.value[id] ?? "0",
+  });
+  window.setTimeout(() => requestFlags("variables"), 300);
+}
+
+function setActorLevel() {
+  if (!selectedActor.value) return;
+  const lv = parseInt(levelInput.value, 10);
+  if (!Number.isFinite(lv) || lv < 1) return;
+  void sendCmd({ type: "setActorLevel", actorId: selectedActor.value.id, level: lv });
+}
+
+function setActorExp() {
+  if (!selectedActor.value) return;
+  const ex = parseInt(expInput.value, 10);
+  if (!Number.isFinite(ex) || ex < 0) return;
+  void sendCmd({ type: "setActorExp", actorId: selectedActor.value.id, exp: ex });
+}
+
+function setActorParam(idx: number) {
+  if (!selectedActor.value) return;
+  const val = parseInt(paramDraft.value[idx] ?? "0", 10);
+  if (!Number.isFinite(val)) return;
+  void sendCmd({ type: "setActorParam", actorId: selectedActor.value.id, paramIndex: idx, value: val });
+}
+
+function teleportTo(mapId: number, x: number, y: number) {
+  void sendCmd({ type: "teleportMap", mapId, x, y });
+}
+
+function teleportCustom() {
+  teleportTo(
+    parseInt(tpMapId.value, 10) || snapshot.value?.map_id || 1,
+    parseInt(tpX.value, 10) || 1,
+    parseInt(tpY.value, 10) || 1,
+  );
+}
+
+function triggerLabel(t: number): string {
+  if (t === 1) return "自动执行";
+  if (t === 2) return "并行处理";
+  return "手动调用";
 }
 
 onMounted(() => {
-  if (window.innerWidth <= 210) {
-    compact.value = true;
-  }
   void pollLive();
-  pollTimer = window.setInterval(() => void pollLive(), 300);
+  pollTimer = window.setInterval(pollLive, 400);
 });
 
 onBeforeUnmount(() => {
@@ -215,641 +534,1923 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <!-- 化小悬浮胶囊形态（全桌面可自由拖动，位于游戏窗口外） -->
-  <div v-if="compact" class="cw-pill">
-    <div class="cw-pill-drag" data-tauri-drag-region title="按住拖动到桌面任意位置">
-      <span class="cw-dot" :class="{ on: snap?.connected }" />
-      <span class="cw-pill-label">修改器</span>
-      <span class="cw-speed" :class="{ active: speedActive }">{{ speedBadgeText }}</span>
-    </div>
-    <button type="button" class="cw-pill-btn" title="展开修改器面板" @click="toggleCompact(false)">
-      ⤢
+  <!-- 化小悬浮胶囊形态（全桌面自由拖动，位于游戏窗口外） -->
+  <div v-if="compact" class="pill-shell" :class="`theme-${theme}`" data-tauri-drag-region>
+    <span class="pill-dot" :class="{ online: connected }"></span>
+    <span class="pill-name" data-tauri-drag-region>Saku 修改器</span>
+    <span v-if="activeSpeed > 1" class="pill-speed">⚡{{ activeSpeed }}x</span>
+    <button
+      type="button"
+      class="pill-btn"
+      data-tauri-drag-region="false"
+      title="展开 MTool 风格修改器"
+      @click="toggleCompact"
+    >
+      展开
     </button>
   </div>
 
-  <!-- 展开面板形态（SakuGame 独立置顶窗口） -->
-  <div v-else class="cw-panel">
-    <header class="cw-head" data-tauri-drag-region>
-      <div class="cw-head-left" data-tauri-drag-region>
-        <span class="cw-dot" :class="{ on: snap?.connected }" />
-        <span class="cw-title" data-tauri-drag-region>
-          {{ snap?.game_title ? snap.game_title : "Saku 实时修改器" }}
+  <!-- 展开形态：MTool 风格宽屏多标签独立修改器窗口 -->
+  <div v-else class="mt-window" :class="`theme-${theme}`">
+    <!-- 顶部经典标题栏 -->
+    <header class="mt-titlebar" data-tauri-drag-region>
+      <div class="mt-title-left" data-tauri-drag-region>
+        <span class="mt-brand-icon" data-tauri-drag-region>⚙</span>
+        <span class="mt-title-text" data-tauri-drag-region>
+          Saku 修改器 - {{ activeTabLabel }} - {{ gameTitle }}
         </span>
+        <span class="mt-conn-chip" :class="{ online: connected, ready }">
+          {{ ready ? "已就绪" : connected ? "标题页" : "未连接" }}
+        </span>
+        <span v-if="activeSpeed > 1" class="mt-speed-chip">⚡{{ activeSpeed }}x</span>
       </div>
-      <span class="cw-speed" :class="{ active: speedActive }">{{ speedBadgeText }}</span>
-      <button type="button" class="cw-icon-btn" title="化小为悬浮胶囊" @click="toggleCompact(true)">
-        —
-      </button>
-      <button type="button" class="cw-icon-btn" title="关闭修改器窗口" @click="closeWindow">
-        ×
-      </button>
+      <div class="mt-title-actions" data-tauri-drag-region="false">
+        <button
+          type="button"
+          class="tb-btn"
+          :title="theme === 'teal' ? '切换深色主题' : '切换经典海蓝主题'"
+          @click="toggleTheme"
+        >
+          {{ theme === "teal" ? "暗夜" : "海蓝" }}
+        </button>
+        <button
+          type="button"
+          class="tb-btn"
+          :class="{ active: pinned }"
+          title="切换窗口置顶"
+          @click="togglePin"
+        >
+          {{ pinned ? "已置顶" : "置顶" }}
+        </button>
+        <button type="button" class="tb-btn" title="缩成悬浮胶囊" @click="toggleCompact">
+          化小
+        </button>
+        <button type="button" class="tb-icon-btn" title="最小化到任务栏" @click="minimizeWindow">
+          —
+        </button>
+        <button type="button" class="tb-icon-btn close" title="关闭修改器窗口" @click="closeWindow">
+          ✕
+        </button>
+      </div>
     </header>
 
-    <div class="cw-conn-bar">
-      <span v-if="snap?.connected && snap?.ready" class="cw-ok">
-        已连接 {{ snap.engine.toUpperCase() }} 游戏 · 实时生效中
-      </span>
-      <span v-else-if="snap?.connected" class="cw-wait">
-        已连上游戏进程 · 进入或读取存档后解锁全部数值
-      </span>
-      <span v-else class="cw-wait">
-        等待游戏连接…（启动 MV/MZ 游戏将自动接入）
-      </span>
-    </div>
-
-    <nav class="cw-tabs">
-      <button type="button" class="cw-tab" :class="{ on: activeTab === 'quick' }" @click="activeTab = 'quick'">
-        常用
-      </button>
-      <button type="button" class="cw-tab" :class="{ on: activeTab === 'stats' }" @click="activeTab = 'stats'">
-        属性
-      </button>
-      <button type="button" class="cw-tab" :class="{ on: activeTab === 'items' }" @click="activeTab = 'items'">
-        物品
-      </button>
-      <button type="button" class="cw-tab" :class="{ on: activeTab === 'flags' }" @click="activeTab = 'flags'">
-        开关/变量
+    <!-- 顶部单排扁平标签栏（MTool 样式） -->
+    <nav class="mt-tabs">
+      <button
+        v-for="tab in TABS"
+        :key="tab.key"
+        type="button"
+        class="mt-tab"
+        :class="{ active: activeTab === tab.key }"
+        @click="activeTab = tab.key"
+      >
+        {{ tab.label }}
+        <span v-if="tab.key === 'locks' && totalLockCount > 0" class="tab-badge">
+          {{ totalLockCount }}
+        </span>
       </button>
     </nav>
 
-    <main class="cw-body">
-      <!-- Tab 1: 常用 -->
-      <template v-if="activeTab === 'quick'">
-        <section class="cw-sec">
-          <div class="cw-sec-title">游戏加速（按住左下角 Ctrl 生效）</div>
-          <div class="cw-row">
-            <label class="cw-check">
-              <input
-                type="checkbox"
-                :checked="snap?.toggles.ctrlSpeedup ?? true"
-                @change="setToggle('ctrlSpeedup', ($event.target as HTMLInputElement).checked)"
-              />
-              启用左 Ctrl 加速
-            </label>
-            <label class="cw-check">
-              <input
-                type="checkbox"
-                :checked="snap?.toggles.alwaysSpeed ?? false"
-                @change="setToggle('alwaysSpeed', ($event.target as HTMLInputElement).checked)"
-              />
-              常驻加速
-            </label>
-          </div>
-          <div class="cw-row">
-            <span class="cw-muted">倍率：</span>
-            <button
-              v-for="r in SPEED_OPTIONS"
-              :key="r"
-              type="button"
-              class="cw-chip"
-              :class="{ on: (snap?.toggles.speedRate ?? 3) === r }"
-              @click="setToggle('speedRate', r)"
-            >
-              {{ r }}x
-            </button>
-          </div>
-        </section>
+    <!-- 主内容区域 -->
+    <main class="mt-body">
+      <!-- ==================== Tab 1: 主页（一屏直出，对照 MTool 布局） ==================== -->
+      <div v-if="activeTab === 'home'" class="home-layout">
+        <!-- Row 1: 金币 + 查看当前事件 + 存档备份 -->
+        <div class="mt-row">
+          <span class="row-label strong">G</span>
+          <input
+            v-model="goldInput"
+            type="number"
+            class="mt-input w-gold"
+            @focus="goldFocused = true"
+            @blur="goldFocused = false"
+            @keydown.enter="applyGold"
+          />
+          <button type="button" class="mt-btn" @click="applyGold">修改</button>
+          <button
+            type="button"
+            class="mt-btn"
+            :class="{ 'btn-locked': locks.gold !== null && locks.gold !== undefined }"
+            @click="toggleGoldLock"
+          >
+            {{ locks.gold !== null && locks.gold !== undefined ? "已锁G" : "锁G" }}
+          </button>
+          <button type="button" class="mt-btn" @click="inspectEvent(true)">查看当前事件</button>
+          <span class="row-sep"></span>
+          <span class="row-label">存档备份:</span>
+          <button type="button" class="mt-btn" @click="backupSavesNow">立即备份存档</button>
+          <button type="button" class="mt-btn" @click="openSaveDir(true)">打开存档备份库</button>
+          <button type="button" class="mt-btn" @click="openSaveDir(false)">打开存档目录</button>
+        </div>
 
-        <section class="cw-sec">
-          <div class="cw-sec-title">实时修改开关</div>
-          <div class="cw-grid2">
-            <button
-              type="button"
-              class="cw-toggle"
-              :class="{ on: snap?.toggles.godMode }"
-              @click="setToggle('godMode', !snap?.toggles.godMode)"
-            >
-              无敌锁血
-            </button>
-            <button
-              type="button"
-              class="cw-toggle"
-              :class="{ on: snap?.toggles.oneHitKill }"
-              @click="setToggle('oneHitKill', !snap?.toggles.oneHitKill)"
-            >
-              一击必杀
-            </button>
-            <button
-              type="button"
-              class="cw-toggle"
-              :class="{ on: snap?.toggles.noEncounter }"
-              @click="setToggle('noEncounter', !snap?.toggles.noEncounter)"
-            >
-              不遇敌
-            </button>
-            <button
-              type="button"
-              class="cw-toggle"
-              :class="{ on: snap?.toggles.noClip }"
-              @click="setToggle('noClip', !snap?.toggles.noClip)"
-            >
-              地图穿墙
-            </button>
-            <button
-              type="button"
-              class="cw-toggle"
-              :class="{ on: snap?.toggles.fastMove }"
-              @click="setToggle('fastMove', !snap?.toggles.fastMove)"
-            >
-              走路加速
-            </button>
-          </div>
-        </section>
+        <!-- Row 2: 启用勾选行 -->
+        <div class="mt-row mt-row-wrap">
+          <span class="row-label">启用:</span>
+          <label class="mt-chk">
+            <input
+              type="checkbox"
+              :checked="toggles?.noClip ?? false"
+              @change="setToggle('noClip', ($event.target as HTMLInputElement).checked)"
+            />
+            穿墙
+          </label>
+          <label class="mt-chk" title="开启后在地图上左键点击任意位置直接瞬移">
+            <input
+              type="checkbox"
+              :checked="toggles?.clickTeleport ?? false"
+              @change="setToggle('clickTeleport', ($event.target as HTMLInputElement).checked)"
+            />
+            点击传送
+          </label>
+          <label class="mt-chk">
+            <input
+              type="checkbox"
+              :checked="toggles?.encounterEnabled ?? true"
+              @change="setToggle('encounterEnabled', ($event.target as HTMLInputElement).checked)"
+            />
+            遇敌
+          </label>
+          <label class="mt-chk">
+            <input
+              type="checkbox"
+              :checked="toggles?.menuEnabled ?? true"
+              @change="setToggle('menuEnabled', ($event.target as HTMLInputElement).checked)"
+            />
+            菜单
+          </label>
+          <label class="mt-chk">
+            <input
+              type="checkbox"
+              :checked="toggles?.saveEnabled ?? true"
+              @change="setToggle('saveEnabled', ($event.target as HTMLInputElement).checked)"
+            />
+            保存
+          </label>
+          <label class="mt-chk">
+            <input
+              type="checkbox"
+              :checked="toggles?.formationEnabled ?? true"
+              @change="setToggle('formationEnabled', ($event.target as HTMLInputElement).checked)"
+            />
+            整队
+          </label>
+          <label class="mt-chk">
+            <input
+              type="checkbox"
+              :checked="toggles?.showFollowers ?? true"
+              @change="setToggle('showFollowers', ($event.target as HTMLInputElement).checked)"
+            />
+            显示跟随者
+          </label>
+          <label class="mt-chk">
+            <input
+              type="checkbox"
+              :checked="toggles?.alwaysDash ?? false"
+              @change="setToggle('alwaysDash', ($event.target as HTMLInputElement).checked)"
+            />
+            总是冲刺
+          </label>
+          <label class="mt-chk">
+            <input
+              type="checkbox"
+              :checked="toggles?.unlockEquip ?? false"
+              @change="setToggle('unlockEquip', ($event.target as HTMLInputElement).checked)"
+            />
+            解锁装备槽
+          </label>
+          <label class="mt-chk">
+            <input
+              type="checkbox"
+              :checked="toggles?.unlockChoices ?? false"
+              @change="setToggle('unlockChoices', ($event.target as HTMLInputElement).checked)"
+            />
+            解锁选项
+          </label>
+          <label class="mt-chk">
+            <input
+              type="checkbox"
+              :checked="toggles?.touchMove ?? true"
+              @change="setToggle('touchMove', ($event.target as HTMLInputElement).checked)"
+            />
+            点击移动
+          </label>
+          <label class="mt-chk">
+            <input
+              type="checkbox"
+              :checked="toggles?.oneHitKill ?? false"
+              @change="setToggle('oneHitKill', ($event.target as HTMLInputElement).checked)"
+            />
+            一击必杀
+          </label>
+        </div>
 
-        <section class="cw-sec">
-          <div class="cw-sec-title">快捷动作</div>
-          <div class="cw-grid2">
-            <button type="button" class="cw-btn" @click="sendCmd({ type: 'healAll' })">全队满血满蓝</button>
-            <button type="button" class="cw-btn" @click="sendCmd({ type: 'winBattle' })">战斗直接胜利</button>
-            <button type="button" class="cw-btn" @click="sendCmd({ type: 'forceSave' })">强制打开存档</button>
-            <button type="button" class="cw-btn" @click="sendCmd({ type: 'gotoTitle' })">返回标题画面</button>
-          </div>
-        </section>
-      </template>
+        <!-- Row 3: 场景管理器.push -->
+        <div class="mt-row mt-row-wrap">
+          <span class="row-label">场景管理器.push:</span>
+          <button
+            v-for="sc in SCENE_BUTTONS"
+            :key="sc.key"
+            type="button"
+            class="mt-btn"
+            @click="sendCmd({ type: 'pushScene', scene: sc.key })"
+          >
+            {{ sc.label }}
+          </button>
+        </div>
 
-      <!-- Tab 2: 属性 -->
-      <template v-else-if="activeTab === 'stats'">
-        <div v-if="!snap?.ready" class="cw-empty">进入或读取游戏存档后即可修改金钱与角色属性</div>
-        <template v-else>
-          <section class="cw-sec">
-            <div class="cw-sec-title">金钱（当前：{{ snap.gold }}）</div>
-            <div class="cw-row">
+        <!-- Row 4: 修复错误 -->
+        <div class="mt-row mt-row-wrap">
+          <span class="row-label">修复错误:</span>
+          <button
+            v-for="fb in FIX_BUTTONS"
+            :key="fb.cmd"
+            type="button"
+            class="mt-btn"
+            @click="sendCmd({ type: fb.cmd })"
+          >
+            {{ fb.label }}
+          </button>
+        </div>
+
+        <!-- Row 5: 上帝模式设置（HP / MP / TP 独立锁定表） -->
+        <div class="god-box">
+          <div class="god-title">上帝模式设置</div>
+          <div class="god-grid">
+            <div class="god-row">
+              <span class="god-stat">HP / HP</span>
+              <label class="mt-chk">
+                <input
+                  type="checkbox"
+                  :checked="toggles?.hpLock ?? false"
+                  @change="setToggle('hpLock', ($event.target as HTMLInputElement).checked)"
+                />
+                锁定
+              </label>
+              <span class="god-val-label">锁定值:</span>
               <input
-                v-model="goldDraft"
+                v-model="hpLockValInput"
                 type="number"
-                class="cw-input"
-                @focus="goldEditing = true"
-                @blur="goldEditing = false"
-                @keydown.enter="setGold"
+                class="mt-input w-lock"
+                @change="setToggle('hpLockVal', parseInt(hpLockValInput, 10) || 9999)"
               />
-              <button type="button" class="cw-mini" @click="setGold">设定</button>
+              <label class="mt-chk">
+                <input
+                  type="checkbox"
+                  :checked="toggles?.hpLockMax ?? true"
+                  @change="setToggle('hpLockMax', ($event.target as HTMLInputElement).checked)"
+                />
+                最大
+              </label>
             </div>
-            <div class="cw-row">
-              <button type="button" class="cw-chip" @click="sendCmd({ type: 'addGold', delta: 10000 })">+1万</button>
-              <button type="button" class="cw-chip" @click="sendCmd({ type: 'addGold', delta: 1000000 })">+100万</button>
-              <button type="button" class="cw-chip" @click="sendCmd({ type: 'setGold', value: 99999999 })">拉满</button>
-            </div>
-          </section>
 
-          <section v-if="currentActor" class="cw-sec">
-            <div class="cw-sec-title">角色属性</div>
-            <div class="cw-row">
-              <select v-model.number="selectedActorId" class="cw-input">
-                <option v-for="a in snap.actors" :key="a.id" :value="a.id">
-                  {{ a.in_party ? "[队] " : "" }}#{{ a.id }} {{ a.name }}
-                </option>
-              </select>
+            <div class="god-row">
+              <span class="god-stat">MP / MP</span>
+              <label class="mt-chk">
+                <input
+                  type="checkbox"
+                  :checked="toggles?.mpLock ?? false"
+                  @change="setToggle('mpLock', ($event.target as HTMLInputElement).checked)"
+                />
+                锁定
+              </label>
+              <span class="god-val-label">锁定值:</span>
+              <input
+                v-model="mpLockValInput"
+                type="number"
+                class="mt-input w-lock"
+                @change="setToggle('mpLockVal', parseInt(mpLockValInput, 10) || 9999)"
+              />
+              <label class="mt-chk">
+                <input
+                  type="checkbox"
+                  :checked="toggles?.mpLockMax ?? true"
+                  @change="setToggle('mpLockMax', ($event.target as HTMLInputElement).checked)"
+                />
+                最大
+              </label>
             </div>
-            <div class="cw-row">
-              <span class="cw-muted">等级</span>
-              <input v-model="levelDraft" type="number" class="cw-num" @keydown.enter="setLevel" />
-              <button type="button" class="cw-mini" @click="setLevel">设定</button>
-              <button type="button" class="cw-mini" @click="sendCmd({ type: 'maxActorLevel', actorId: currentActor.id })">
-                满级
-              </button>
-              <button type="button" class="cw-mini" @click="sendCmd({ type: 'learnAllSkills', actorId: currentActor.id })">
-                全技能
-              </button>
+
+            <div class="god-row">
+              <span class="god-stat">TP / TP</span>
+              <label class="mt-chk">
+                <input
+                  type="checkbox"
+                  :checked="toggles?.tpLock ?? false"
+                  @change="setToggle('tpLock', ($event.target as HTMLInputElement).checked)"
+                />
+                锁定
+              </label>
+              <span class="god-val-label">锁定值:</span>
+              <input
+                v-model="tpLockValInput"
+                type="number"
+                class="mt-input w-lock"
+                @change="setToggle('tpLockVal', parseInt(tpLockValInput, 10) || 100)"
+              />
+              <label class="mt-chk">
+                <input
+                  type="checkbox"
+                  :checked="toggles?.tpLockMax ?? true"
+                  @change="setToggle('tpLockMax', ($event.target as HTMLInputElement).checked)"
+                />
+                最大
+              </label>
             </div>
-            <div class="cw-row">
-              <span class="cw-muted">
-                HP {{ currentActor.hp }}/{{ currentActor.mhp }} · MP {{ currentActor.mp }}/{{ currentActor.mmp }}
-              </span>
-              <button type="button" class="cw-mini" @click="sendCmd({ type: 'healActor', actorId: currentActor.id })">
-                回满
-              </button>
-            </div>
-            <div class="cw-stat-list">
-              <div v-for="(label, idx) in PARAM_LABELS" :key="idx" class="cw-stat-row">
-                <span>{{ label }} ({{ currentActor.params[idx] ?? 0 }})</span>
+          </div>
+        </div>
+
+        <!-- Row 6: 战斗快捷 -->
+        <div class="mt-row mt-row-wrap">
+          <span class="row-label">战斗快捷:</span>
+          <button
+            v-for="bb in BATTLE_BUTTONS"
+            :key="bb.cmd"
+            type="button"
+            class="mt-btn"
+            @click="sendCmd({ type: bb.cmd })"
+          >
+            {{ bb.label }}
+          </button>
+        </div>
+
+        <!-- Row 7: 加速倍率 + 左 Ctrl 加速 + 移速 + 经验倍率 -->
+        <div class="mt-row mt-row-wrap">
+          <span class="row-label">加速倍率:</span>
+          <input
+            v-model="speedRateInput"
+            type="number"
+            min="1"
+            max="20"
+            class="mt-input w-tiny"
+            @change="applySpeedRate()"
+          />
+          <button
+            v-for="r in [2, 3, 5, 10]"
+            :key="r"
+            type="button"
+            class="mt-btn mini"
+            :class="{ 'btn-active': (toggles?.speedRate ?? 3) === r }"
+            @click="applySpeedRate(r)"
+          >
+            {{ r }}x
+          </button>
+          <label class="mt-chk" title="按住键盘左下角 Ctrl 键即时加速，松开恢复原速">
+            <input
+              type="checkbox"
+              :checked="toggles?.ctrlSpeedup ?? true"
+              @change="setToggle('ctrlSpeedup', ($event.target as HTMLInputElement).checked)"
+            />
+            左 Ctrl 按住加速
+          </label>
+          <label class="mt-chk">
+            <input
+              type="checkbox"
+              :checked="toggles?.alwaysSpeed ?? false"
+              @change="setToggle('alwaysSpeed', ($event.target as HTMLInputElement).checked)"
+            />
+            总是加速
+          </label>
+          <span class="row-label">移动速度增加:</span>
+          <input
+            v-model="moveSpeedInput"
+            type="number"
+            step="0.5"
+            min="-2"
+            max="5"
+            class="mt-input w-tiny"
+            @change="setToggle('moveSpeedAdd', parseFloat(moveSpeedInput) || 0)"
+          />
+          <span class="row-label">经验倍率:</span>
+          <input
+            v-model="expRateInput"
+            type="number"
+            step="0.5"
+            min="0"
+            max="100"
+            class="mt-input w-tiny"
+            @change="setToggle('expRate', parseFloat(expRateInput) || 1)"
+          />
+        </div>
+
+        <!-- Row 8: 字体 & 调试快捷 & 实时坐标 -->
+        <div class="mt-row mt-row-wrap mt-row-footer">
+          <span class="row-label">字体大小调整:</span>
+          <input
+            v-model="fontOffsetInput"
+            type="number"
+            min="-10"
+            max="12"
+            class="mt-input w-tiny"
+            @change="setToggle('fontSizeOffset', parseInt(fontOffsetInput, 10) || 0)"
+          />
+          <button type="button" class="mt-btn" @click="sendCmd({ type: 'openDevTools' })">
+            开发者控制台
+          </button>
+          <button type="button" class="mt-btn" @click="sendCmd({ type: 'resetBgm' })">
+            初始化BGM播放器
+          </button>
+          <span class="loc-readout">
+            <template v-if="ready">
+              地图 #{{ snapshot?.map_id }} {{ snapshot?.map_name || "—" }} ({{ snapshot?.player_x }},
+              {{ snapshot?.player_y }}) · {{ snapshot?.scene_name || "Scene" }}
+            </template>
+            <template v-else-if="connected">
+              已连接游戏（{{ snapshot?.scene_name || "标题页" }}），进入存档后全部功能生效
+            </template>
+            <template v-else>
+              等待游戏接入（桥接端口 {{ snapshot?.bridge_port || "—" }}），从 SakuGame 启动 MV/MZ 游戏将自动连入
+            </template>
+          </span>
+        </div>
+      </div>
+
+      <!-- ==================== Tabs 2/3/4: 物品 / 防具 / 武器 ==================== -->
+      <div
+        v-else-if="activeTab === 'items' || activeTab === 'armors' || activeTab === 'weapons'"
+        class="table-page"
+      >
+        <div class="toolbar">
+          <input
+            v-model="itemSearch"
+            type="text"
+            class="mt-input flex-1"
+            :placeholder="`搜索${activeTabLabel}名称、描述或 ID...`"
+            @input="requestItems(currentItemSubTab())"
+          />
+          <label class="mt-chk">
+            <input
+              v-model="itemOwnedOnly"
+              type="checkbox"
+              @change="requestItems(currentItemSubTab())"
+            />
+            仅已拥有
+          </label>
+          <button type="button" class="mt-btn" @click="requestItems(currentItemSubTab())">
+            刷新
+          </button>
+          <button type="button" class="mt-btn" @click="gainAllFilteredItems(99)">
+            当前列表全 +99
+          </button>
+          <span class="count-hint">共 {{ itemTotal }} 项</span>
+        </div>
+        <div class="data-scroll">
+          <table class="mt-table">
+            <thead>
+              <tr>
+                <th style="width: 58px">ID</th>
+                <th style="width: 210px">名称</th>
+                <th>说明</th>
+                <th style="width: 118px">数量</th>
+                <th style="width: 175px">快捷操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="row in itemRows" :key="row.id">
+                <td class="mono">#{{ row.id }}</td>
+                <td class="cell-name">{{ row.name }}</td>
+                <td class="cell-desc">{{ row.desc }}</td>
+                <td>
+                  <div class="inline-edit">
+                    <input
+                      v-model="itemDraft[row.id]"
+                      type="number"
+                      min="0"
+                      class="mt-input w-cell"
+                      @keydown.enter="setItemCount(row.id)"
+                    />
+                    <button type="button" class="mt-btn mini" @click="setItemCount(row.id)">
+                      设
+                    </button>
+                  </div>
+                </td>
+                <td>
+                  <div class="btn-group">
+                    <button type="button" class="mt-btn mini" @click="gainItem(row.id, 1)">+1</button>
+                    <button type="button" class="mt-btn mini" @click="gainItem(row.id, 10)">+10</button>
+                    <button type="button" class="mt-btn mini" @click="gainItem(row.id, 99)">+99</button>
+                    <button
+                      type="button"
+                      class="mt-btn mini"
+                      @click="clearItemCount(row.id)"
+                    >
+                      0
+                    </button>
+                  </div>
+                </td>
+              </tr>
+              <tr v-if="!itemRows.length">
+                <td colspan="5" class="empty-cell">
+                  {{ ready ? "未匹配到符合条件的条目" : "请先进入游戏存档后点击刷新" }}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- ==================== Tabs 5/6: 开关 / 变量 ==================== -->
+      <div v-else-if="activeTab === 'switches' || activeTab === 'variables'" class="table-page">
+        <div class="toolbar">
+          <input
+            v-model="flagSearch"
+            type="text"
+            class="mt-input flex-1"
+            :placeholder="`搜索${activeTab === 'switches' ? '开关' : '变量'}名称或 ID...`"
+            @input="requestFlags(currentFlagSubTab())"
+          />
+          <label class="mt-chk">
+            <input
+              v-model="flagNonZeroOnly"
+              type="checkbox"
+              @change="requestFlags(currentFlagSubTab())"
+            />
+            仅非零 / ON
+          </label>
+          <button type="button" class="mt-btn" @click="requestFlags(currentFlagSubTab())">刷新</button>
+          <span class="count-hint">共 {{ flagTotal }} 项（最多显示 300）</span>
+        </div>
+        <div class="data-scroll">
+          <table class="mt-table">
+            <thead>
+              <tr>
+                <th style="width: 68px">ID</th>
+                <th>名称</th>
+                <th style="width: 240px">当前值 / 修改</th>
+                <th style="width: 82px">锁定</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="row in flagRows" :key="row.id">
+                <td class="mono">#{{ row.id }}</td>
+                <td class="cell-name">{{ row.name || "(未命名)" }}</td>
+                <td>
+                  <template v-if="activeTab === 'switches'">
+                    <button
+                      type="button"
+                      class="mt-btn mini"
+                      :class="{ 'btn-active': !!row.value }"
+                      @click="toggleSwitchVal(row.id, row.value)"
+                    >
+                      {{ row.value ? "ON (开)" : "OFF (关)" }}
+                    </button>
+                  </template>
+                  <template v-else>
+                    <div class="inline-edit">
+                      <input
+                        v-model="varDraft[row.id]"
+                        type="text"
+                        class="mt-input w-var"
+                        @keydown.enter="applyVariableVal(row.id)"
+                      />
+                      <button type="button" class="mt-btn mini" @click="applyVariableVal(row.id)">
+                        修改
+                      </button>
+                    </div>
+                  </template>
+                </td>
+                <td>
+                  <button
+                    type="button"
+                    class="mt-btn mini"
+                    :class="{ 'btn-locked': row.locked }"
+                    @click="
+                      activeTab === 'switches'
+                        ? toggleSwitchLock(row.id, row.value, row.locked)
+                        : toggleVariableLock(row.id, row.locked)
+                    "
+                  >
+                    {{ row.locked ? "已锁" : "锁定" }}
+                  </button>
+                </td>
+              </tr>
+              <tr v-if="!flagRows.length">
+                <td colspan="4" class="empty-cell">
+                  {{ ready ? "未匹配到数据" : "请先进入游戏存档后点击刷新" }}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- ==================== Tab 7: 角色 ==================== -->
+      <div v-else-if="activeTab === 'actors'" class="split-page">
+        <aside class="side-list">
+          <div class="side-title">角色列表 ({{ actors.length }})</div>
+          <div class="side-scroll">
+            <button
+              v-for="a in actors"
+              :key="a.id"
+              type="button"
+              class="side-item"
+              :class="{ active: selectedActor?.id === a.id }"
+              @click="selectedActorId = a.id"
+            >
+              <span class="mono">#{{ a.id }}</span>
+              <span class="side-name">{{ a.name }}</span>
+              <span v-if="a.in_party" class="party-tag">队内</span>
+            </button>
+            <div v-if="!actors.length" class="empty-cell">等待进入存档...</div>
+          </div>
+        </aside>
+
+        <section v-if="selectedActor" class="actor-panel">
+          <div class="mt-row mt-row-wrap">
+            <span class="actor-header">
+              #{{ selectedActor.id }} {{ selectedActor.name }}
+              <small v-if="selectedActor.class_name">({{ selectedActor.class_name }})</small>
+            </span>
+            <span class="actor-vitals">
+              HP {{ selectedActor.hp }}/{{ selectedActor.mhp }} · MP {{ selectedActor.mp }}/{{
+                selectedActor.mmp
+              }}
+              · TP {{ selectedActor.tp ?? 0 }}
+            </span>
+            <button
+              type="button"
+              class="mt-btn"
+              @click="sendCmd({ type: 'healActor', actorId: selectedActor.id })"
+            >
+              回满状态
+            </button>
+            <button
+              type="button"
+              class="mt-btn"
+              @click="sendCmd({ type: 'clearActorStates', actorId: selectedActor.id })"
+            >
+              清除异常
+            </button>
+            <button
+              type="button"
+              class="mt-btn"
+              @click="sendCmd({ type: 'maxActorLevel', actorId: selectedActor.id })"
+            >
+              满级 ({{ selectedActor.max_level }})
+            </button>
+            <button
+              type="button"
+              class="mt-btn"
+              @click="sendCmd({ type: 'learnAllSkills', actorId: selectedActor.id })"
+            >
+              习得全部技能
+            </button>
+            <button
+              type="button"
+              class="mt-btn"
+              @click="
+                sendCmd({
+                  type: 'togglePartyMember',
+                  actorId: selectedActor.id,
+                  inParty: !selectedActor.in_party,
+                })
+              "
+            >
+              {{ selectedActor.in_party ? "移出队伍" : "加入队伍" }}
+            </button>
+          </div>
+
+          <div class="mt-row mt-row-wrap">
+            <span class="row-label">等级:</span>
+            <input
+              v-model="levelInput"
+              type="number"
+              min="1"
+              class="mt-input w-tiny"
+              @keydown.enter="setActorLevel"
+            />
+            <button type="button" class="mt-btn" @click="setActorLevel">设置等级</button>
+            <span class="row-sep"></span>
+            <span class="row-label">当前经验:</span>
+            <input
+              v-model="expInput"
+              type="number"
+              min="0"
+              class="mt-input w-gold"
+              @keydown.enter="setActorExp"
+            />
+            <button type="button" class="mt-btn" @click="setActorExp">设置经验</button>
+          </div>
+
+          <div class="params-grid">
+            <div v-for="(label, idx) in PARAM_NAMES" :key="label" class="param-card">
+              <div class="param-head">
+                <span>{{ label }}</span>
+                <strong class="mono">{{ selectedActor.params[idx] ?? 0 }}</strong>
+              </div>
+              <div class="param-ctrl">
+                <input
+                  v-model="paramDraft[idx]"
+                  type="number"
+                  class="mt-input w-cell"
+                  @keydown.enter="setActorParam(idx)"
+                />
+                <button type="button" class="mt-btn mini" @click="setActorParam(idx)">设</button>
                 <button
                   type="button"
-                  class="cw-mini"
-                  @click="sendCmd({ type: 'addActorParam', actorId: currentActor.id, paramIndex: idx, delta: 50 })"
+                  class="mt-btn mini"
+                  @click="
+                    sendCmd({
+                      type: 'addActorParam',
+                      actorId: selectedActor.id,
+                      paramIndex: idx,
+                      delta: 100,
+                    })
+                  "
                 >
-                  +50
+                  +100
                 </button>
                 <button
                   type="button"
-                  class="cw-mini"
-                  @click="sendCmd({ type: 'addActorParam', actorId: currentActor.id, paramIndex: idx, delta: 500 })"
+                  class="mt-btn mini"
+                  @click="
+                    sendCmd({
+                      type: 'addActorParam',
+                      actorId: selectedActor.id,
+                      paramIndex: idx,
+                      delta: 999,
+                    })
+                  "
                 >
-                  +500
+                  +999
                 </button>
               </div>
             </div>
-          </section>
-        </template>
-      </template>
+          </div>
+        </section>
+      </div>
 
-      <!-- Tab 3: 物品 -->
-      <template v-else-if="activeTab === 'items'">
-        <div v-if="!snap?.ready" class="cw-empty">进入或读取游戏存档后即可搜索并修改物品</div>
-        <template v-else>
-          <div class="cw-row">
-            <button type="button" class="cw-chip" :class="{ on: itemSubTab === 'items' }" @click="itemSubTab = 'items'">
-              道具
-            </button>
-            <button type="button" class="cw-chip" :class="{ on: itemSubTab === 'weapons' }" @click="itemSubTab = 'weapons'">
-              武器
-            </button>
-            <button type="button" class="cw-chip" :class="{ on: itemSubTab === 'armors' }" @click="itemSubTab = 'armors'">
-              防具
-            </button>
-            <button type="button" class="cw-mini cw-right" @click="gainAllFiltered">当前全+99</button>
-          </div>
-          <div class="cw-row">
-            <input v-model="itemQuery" class="cw-input" placeholder="搜索物品名称或 ID…" />
-            <button type="button" class="cw-mini" @click="requestItems">刷新</button>
-          </div>
-          <div class="cw-list">
-            <div v-if="itemRows.length === 0" class="cw-empty">暂无匹配物品</div>
-            <div v-for="row in itemRows" :key="row.id" class="cw-list-row">
-              <span class="cw-name" :title="row.name">#{{ row.id }} {{ row.name }}</span>
-              <span class="cw-count">{{ row.count ?? 0 }}</span>
-              <button type="button" class="cw-mini" @click="gainItem(row.id, -1)">-1</button>
-              <button type="button" class="cw-mini" @click="gainItem(row.id, 1)">+1</button>
-              <button type="button" class="cw-mini" @click="gainItem(row.id, 10)">+10</button>
-              <button type="button" class="cw-mini" @click="gainItem(row.id, 99)">+99</button>
-            </div>
-            <div v-if="itemTotal > itemRows.length" class="cw-muted">
-              仅显示前 {{ itemRows.length }} 条（共 {{ itemTotal }} 条），可输入关键词筛选
-            </div>
-          </div>
-        </template>
-      </template>
+      <!-- ==================== Tab 8: 地图传送 ==================== -->
+      <div v-else-if="activeTab === 'maps'" class="table-page">
+        <div class="toolbar">
+          <span class="row-label">目标地图ID:</span>
+          <input v-model="tpMapId" type="number" min="1" class="mt-input w-tiny" />
+          <span class="row-label">X:</span>
+          <input v-model="tpX" type="number" min="0" class="mt-input w-tiny" />
+          <span class="row-label">Y:</span>
+          <input v-model="tpY" type="number" min="0" class="mt-input w-tiny" />
+          <button type="button" class="mt-btn btn-active" @click="teleportCustom">立即传送</button>
+          <span class="row-sep"></span>
+          <input
+            v-model="mapSearch"
+            type="text"
+            class="mt-input flex-1"
+            placeholder="搜索地图名称或 ID..."
+            @input="requestMaps"
+          />
+          <button type="button" class="mt-btn" @click="requestMaps">刷新</button>
+        </div>
 
-      <!-- Tab 4: 开关/变量 -->
-      <template v-else>
-        <div v-if="!snap?.ready" class="cw-empty">进入或读取游戏存档后即可检索开关与变量</div>
-        <template v-else>
-          <div class="cw-row">
-            <button
-              type="button"
-              class="cw-chip"
-              :class="{ on: flagSubTab === 'switches' }"
-              @click="flagSubTab = 'switches'"
-            >
-              开关
-            </button>
-            <button
-              type="button"
-              class="cw-chip"
-              :class="{ on: flagSubTab === 'variables' }"
-              @click="flagSubTab = 'variables'"
-            >
-              变量
-            </button>
-            <label class="cw-check cw-right">
-              <input v-model="flagNonZeroOnly" type="checkbox" />
-              仅已开/非零
-            </label>
+        <div class="maps-split">
+          <div class="data-scroll">
+            <table class="mt-table">
+              <thead>
+                <tr>
+                  <th style="width: 58px">ID</th>
+                  <th>地图名称 (共 {{ mapTotal }})</th>
+                  <th style="width: 72px">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="m in mapRows"
+                  :key="m.id"
+                  :class="{ 'row-highlight': m.id === snapshot?.map_id }"
+                >
+                  <td class="mono">#{{ m.id }}</td>
+                  <td class="cell-name">{{ m.name }}</td>
+                  <td>
+                    <button
+                      type="button"
+                      class="mt-btn mini"
+                      @click="teleportTo(m.id, parseInt(tpX, 10) || 1, parseInt(tpY, 10) || 1)"
+                    >
+                      传送
+                    </button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
           </div>
-          <div class="cw-row">
-            <input v-model="flagQuery" class="cw-input" placeholder="搜索编号或名称（如 好感 / CG / 回想）…" />
-            <button type="button" class="cw-mini" @click="requestFlags">刷新</button>
+
+          <div class="data-scroll">
+            <table class="mt-table">
+              <thead>
+                <tr>
+                  <th style="width: 52px">事件</th>
+                  <th>当前地图事件 ({{ mapEvents.length }})</th>
+                  <th style="width: 66px">坐标</th>
+                  <th style="width: 60px">瞬移</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="ev in mapEvents" :key="ev.id">
+                  <td class="mono">#{{ ev.id }}</td>
+                  <td class="cell-name">{{ ev.name }}</td>
+                  <td class="mono">{{ ev.x }},{{ ev.y }}</td>
+                  <td>
+                    <button
+                      type="button"
+                      class="mt-btn mini"
+                      @click="teleportTo(snapshot?.map_id || 1, ev.x, ev.y)"
+                    >
+                      前往
+                    </button>
+                  </td>
+                </tr>
+                <tr v-if="!mapEvents.length">
+                  <td colspan="4" class="empty-cell">当前地图暂无可见事件</td>
+                </tr>
+              </tbody>
+            </table>
           </div>
-          <div class="cw-list">
-            <div v-if="flagRows.length === 0" class="cw-empty">暂无匹配条目</div>
-            <div v-for="row in flagRows" :key="row.id" class="cw-list-row">
-              <span class="cw-name" :title="`#${row.id} ${row.name}`">
-                #{{ row.id }} {{ row.name || "(未命名)" }}
+        </div>
+      </div>
+
+      <!-- ==================== Tab 9: 公共事件 ==================== -->
+      <div v-else-if="activeTab === 'commonEvents'" class="table-page">
+        <div class="toolbar">
+          <input
+            v-model="ceSearch"
+            type="text"
+            class="mt-input flex-1"
+            placeholder="搜索公共事件名称或 ID..."
+            @input="requestCommonEvents"
+          />
+          <button type="button" class="mt-btn" @click="requestCommonEvents">刷新</button>
+          <span class="count-hint">共 {{ ceTotal }} 项</span>
+        </div>
+        <div class="data-scroll">
+          <table class="mt-table">
+            <thead>
+              <tr>
+                <th style="width: 68px">ID</th>
+                <th>公共事件名称</th>
+                <th style="width: 110px">触发方式</th>
+                <th style="width: 96px">执行</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="ce in ceRows" :key="ce.id">
+                <td class="mono">#{{ ce.id }}</td>
+                <td class="cell-name">{{ ce.name }}</td>
+                <td>{{ triggerLabel(ce.trigger) }}</td>
+                <td>
+                  <button
+                    type="button"
+                    class="mt-btn mini"
+                    @click="sendCmd({ type: 'runCommonEvent', id: ce.id })"
+                  >
+                    立即执行
+                  </button>
+                </td>
+              </tr>
+              <tr v-if="!ceRows.length">
+                <td colspan="4" class="empty-cell">
+                  {{ ready ? "未找到公共事件" : "请先进入游戏存档后点击刷新" }}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- ==================== Tab 10: 数据锁定 ==================== -->
+      <div v-else-if="activeTab === 'locks'" class="table-page">
+        <div class="toolbar">
+          <span class="row-label">当前已启用 {{ totalLockCount }} 项实时锁定</span>
+          <button
+            type="button"
+            class="mt-btn"
+            @click="sendCmd({ type: 'clearAllLocks' })"
+          >
+            一键解除全部锁定
+          </button>
+        </div>
+        <div class="data-scroll locks-list">
+          <div class="lock-section">
+            <div class="lock-sec-title">基础属性与金钱锁定</div>
+            <div class="mt-row mt-row-wrap">
+              <span v-if="toggles?.hpLock" class="lock-chip">
+                HP 锁定 ({{ toggles.hpLockMax ? "最大" : toggles.hpLockVal }})
+                <button type="button" @click="setToggle('hpLock', false)">✕</button>
               </span>
-              <template v-if="flagSubTab === 'switches'">
+              <span v-if="toggles?.mpLock" class="lock-chip">
+                MP 锁定 ({{ toggles.mpLockMax ? "最大" : toggles.mpLockVal }})
+                <button type="button" @click="setToggle('mpLock', false)">✕</button>
+              </span>
+              <span v-if="toggles?.tpLock" class="lock-chip">
+                TP 锁定 ({{ toggles.tpLockMax ? "最大" : toggles.tpLockVal }})
+                <button type="button" @click="setToggle('tpLock', false)">✕</button>
+              </span>
+              <span
+                v-if="locks.gold !== null && locks.gold !== undefined"
+                class="lock-chip"
+              >
+                金钱 G = {{ locks.gold }}
                 <button
                   type="button"
-                  class="cw-chip"
-                  :class="{ on: Boolean(row.value) }"
-                  @click="toggleSwitch(row.id, row.value)"
+                  @click="sendCmd({ type: 'setLock', kind: 'gold', enabled: false })"
                 >
-                  {{ row.value ? "ON" : "OFF" }}
+                  ✕
                 </button>
-              </template>
-              <template v-else>
-                <input
-                  class="cw-num"
-                  :value="varDrafts[row.id] ?? String(row.value ?? 0)"
-                  @input="varDrafts[row.id] = ($event.target as HTMLInputElement).value"
-                  @keydown.enter="applyVariable(row.id, row.value)"
-                />
-                <button type="button" class="cw-mini" @click="applyVariable(row.id, row.value)">改</button>
-              </template>
-            </div>
-            <div v-if="flagTotal > flagRows.length" class="cw-muted">
-              仅显示前 {{ flagRows.length }} 条（共 {{ flagTotal }} 条），可输入关键词筛选
+              </span>
+              <span
+                v-if="
+                  !toggles?.hpLock &&
+                  !toggles?.mpLock &&
+                  !toggles?.tpLock &&
+                  (locks.gold === null || locks.gold === undefined)
+                "
+                class="muted-note"
+              >
+                暂无（可在「主页」勾选 HP/MP/TP 锁定或点击「锁G」）
+              </span>
             </div>
           </div>
-        </template>
-      </template>
+
+          <div class="lock-section">
+            <div class="lock-sec-title">已锁定开关 ({{ locks.switches?.length ?? 0 }})</div>
+            <table v-if="locks.switches?.length" class="mt-table">
+              <tbody>
+                <tr v-for="sw in locks.switches" :key="sw.id">
+                  <td class="mono" style="width: 68px">#{{ sw.id }}</td>
+                  <td>{{ sw.name || "(未命名)" }}</td>
+                  <td style="width: 90px">{{ sw.value ? "ON" : "OFF" }}</td>
+                  <td style="width: 80px">
+                    <button
+                      type="button"
+                      class="mt-btn mini"
+                      @click="sendCmd({ type: 'setLock', kind: 'switch', id: sw.id, enabled: false })"
+                    >
+                      解锁
+                    </button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+            <div v-else class="muted-note">暂无锁定开关（可在「开关」标签页点击「锁定」）</div>
+          </div>
+
+          <div class="lock-section">
+            <div class="lock-sec-title">已锁定变量 ({{ locks.variables?.length ?? 0 }})</div>
+            <table v-if="locks.variables?.length" class="mt-table">
+              <tbody>
+                <tr v-for="vr in locks.variables" :key="vr.id">
+                  <td class="mono" style="width: 68px">#{{ vr.id }}</td>
+                  <td>{{ vr.name || "(未命名)" }}</td>
+                  <td class="mono" style="width: 140px">{{ vr.value }}</td>
+                  <td style="width: 80px">
+                    <button
+                      type="button"
+                      class="mt-btn mini"
+                      @click="
+                        sendCmd({ type: 'setLock', kind: 'variable', id: vr.id, enabled: false })
+                      "
+                    >
+                      解锁
+                    </button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+            <div v-else class="muted-note">暂无锁定变量（可在「变量」标签页点击「锁定」）</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ==================== Tab 11: 调试 / 当前事件 / JS 控制台 ==================== -->
+      <div v-else-if="activeTab === 'debug'" class="debug-page">
+        <div class="debug-box">
+          <div class="mt-row mt-row-wrap">
+            <span class="row-label strong">当前事件检查器</span>
+            <button type="button" class="mt-btn" @click="inspectEvent(false)">刷新事件状态</button>
+            <button type="button" class="mt-btn" @click="sendCmd({ type: 'clearCurrentEvent' })">
+              清除当前事件
+            </button>
+            <button type="button" class="mt-btn" @click="sendCmd({ type: 'fixErrorFreeze' })">
+              修复报错卡死
+            </button>
+            <button type="button" class="mt-btn" @click="sendCmd({ type: 'openDevTools' })">
+              打开 DevTools
+            </button>
+          </div>
+          <div v-if="eventInfo" class="event-grid mono">
+            <div>场景：{{ eventInfo.scene }}</div>
+            <div>地图：#{{ eventInfo.map_id }} {{ eventInfo.map_name }}</div>
+            <div>坐标：({{ eventInfo.player_x }}, {{ eventInfo.player_y }})</div>
+            <div>运行中：{{ eventInfo.running ? "是" : "否" }}</div>
+            <div>事件 ID：{{ eventInfo.event_id }}</div>
+            <div>指令进度：{{ eventInfo.index }} / {{ eventInfo.list_len }} (code {{ eventInfo.current_code }})</div>
+            <div class="event-params">参数：{{ eventInfo.current_params || "—" }}</div>
+          </div>
+          <div v-else class="muted-note">点击「刷新事件状态」读取当前地图与事件解释器状态。</div>
+        </div>
+
+        <div class="debug-box flex-1">
+          <div class="mt-row mt-row-wrap">
+            <span class="row-label strong">游戏内 JS 控制台 (eval)</span>
+            <button type="button" class="mt-btn btn-active" @click="runJsEval">执行脚本</button>
+            <button
+              type="button"
+              class="mt-btn mini"
+              @click="jsCode = '$gameParty.gainGold(100000); $gameParty.gold()'"
+            >
+              +10万G
+            </button>
+            <button
+              type="button"
+              class="mt-btn mini"
+              @click="jsCode = '$gameParty.members().map(a => ({ id: a.actorId(), name: a.name(), lv: a.level }))'"
+            >
+              查队伍
+            </button>
+            <button
+              type="button"
+              class="mt-btn mini"
+              @click="jsCode = 'SceneManager.push(Scene_Debug)'"
+            >
+              开官方调试
+            </button>
+          </div>
+          <textarea
+            v-model="jsCode"
+            class="js-input mono"
+            rows="4"
+            placeholder="输入在游戏上下文中执行的 JS 代码..."
+            @keydown.ctrl.enter="runJsEval"
+          ></textarea>
+          <pre class="js-output mono" :class="{ err: !jsOk }">{{
+            jsOutput || "按 Ctrl+Enter 或点击「执行脚本」查看返回值..."
+          }}</pre>
+        </div>
+      </div>
     </main>
 
-    <div v-if="toastText" class="cw-toast">{{ toastText }}</div>
+    <!-- 底部浮层 Toast -->
+    <div v-if="toast" class="mt-toast">{{ toast }}</div>
   </div>
 </template>
 
 <style scoped>
-.cw-pill {
-  width: 100vw;
-  height: 100vh;
-  display: flex;
-  align-items: center;
-  background: #131722;
-  border: 1px solid rgba(116, 164, 255, 0.55);
-  color: #e8edf7;
-  padding: 0 6px 0 9px;
-  gap: 6px;
-  user-select: none;
-  overflow: hidden;
-}
-.cw-pill-drag {
-  flex: 1;
-  min-width: 0;
-  height: 100%;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  cursor: move;
-}
-.cw-pill-label {
-  font-size: 12px;
-  font-weight: 700;
-  white-space: nowrap;
-}
-.cw-pill-btn {
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  background: rgba(255, 255, 255, 0.09);
-  color: #fff;
-  cursor: pointer;
-  padding: 0;
-  font-size: 12px;
-}
-.cw-pill-btn:hover {
-  background: rgba(96, 165, 250, 0.35);
+/* ==================== Theme Tokens ==================== */
+.theme-teal {
+  --win-bg: linear-gradient(180deg, #0d6e84 0%, #0a576a 100%);
+  --title-bg: #cdd8df;
+  --title-fg: #14242f;
+  --title-border: #8aa3b0;
+  --tab-bar-bg: #0b5d70;
+  --tab-bg: transparent;
+  --tab-fg: #e4f4f8;
+  --tab-border: rgba(255, 255, 255, 0.38);
+  --tab-active-bg: #e2edf1;
+  --tab-active-fg: #102a36;
+  --fg: #eef8fb;
+  --fg-muted: #bce0ea;
+  --btn-bg: #d9e5e9;
+  --btn-hover: #eef6f9;
+  --btn-fg: #122530;
+  --btn-border: #89a5b2;
+  --btn-active-bg: #2563eb;
+  --btn-active-fg: #ffffff;
+  --btn-lock-bg: #f59e0b;
+  --btn-lock-fg: #141c24;
+  --input-bg: #d6e2e7;
+  --input-fg: #10212b;
+  --input-border: #7d9aa7;
+  --panel-bg: rgba(7, 52, 65, 0.45);
+  --panel-border: rgba(255, 255, 255, 0.22);
+  --table-head-bg: rgba(6, 44, 56, 0.78);
+  --table-row-alt: rgba(255, 255, 255, 0.05);
+  --table-row-hover: rgba(255, 255, 255, 0.13);
+  --accent: #38bdf8;
 }
 
-.cw-panel {
+.theme-dark {
+  --win-bg: linear-gradient(180deg, #161d27 0%, #10161e 100%);
+  --title-bg: #1e2736;
+  --title-fg: #e5edf7;
+  --title-border: #2f3c52;
+  --tab-bar-bg: #18202c;
+  --tab-bg: transparent;
+  --tab-fg: #c2d1e5;
+  --tab-border: #334259;
+  --tab-active-bg: #3b82f6;
+  --tab-active-fg: #ffffff;
+  --fg: #e7eef8;
+  --fg-muted: #93a7c2;
+  --btn-bg: #273447;
+  --btn-hover: #33435c;
+  --btn-fg: #e7eef8;
+  --btn-border: #3d4f6a;
+  --btn-active-bg: #2563eb;
+  --btn-active-fg: #ffffff;
+  --btn-lock-bg: #d97706;
+  --btn-lock-fg: #ffffff;
+  --input-bg: #121923;
+  --input-fg: #eef4fc;
+  --input-border: #3c4d68;
+  --panel-bg: rgba(255, 255, 255, 0.04);
+  --panel-border: rgba(255, 255, 255, 0.12);
+  --table-head-bg: #1a2330;
+  --table-row-alt: rgba(255, 255, 255, 0.025);
+  --table-row-hover: rgba(59, 130, 246, 0.14);
+  --accent: #60a5fa;
+}
+
+/* ==================== Compact Floating Pill ==================== */
+.pill-shell {
   width: 100vw;
   height: 100vh;
   display: flex;
-  flex-direction: column;
-  background: #10141e;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  color: #e8edf7;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px;
+  box-sizing: border-box;
+  background: var(--win-bg);
+  border: 1px solid var(--tab-border);
+  border-radius: 10px;
+  color: var(--fg);
   font-size: 12px;
   user-select: none;
-  position: relative;
   overflow: hidden;
 }
-.cw-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 10px;
-  background: #192030;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
-  cursor: move;
-}
-.cw-head-left {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.cw-title {
-  font-weight: 700;
-  font-size: 12.5px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.cw-dot {
+
+.pill-dot {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: #f59e0b;
+  background: #94a3b8;
   flex-shrink: 0;
 }
-.cw-dot.on {
-  background: #34d399;
-  box-shadow: 0 0 6px #34d399;
+
+.pill-dot.online {
+  background: #22c55e;
+  box-shadow: 0 0 6px #22c55e;
 }
-.cw-speed {
-  padding: 1px 7px;
-  border-radius: 999px;
-  font-size: 11px;
-  background: rgba(255, 255, 255, 0.1);
-  color: #b9c7df;
+
+.pill-name {
+  font-weight: 700;
+  flex: 1;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-.cw-speed.active {
+
+.pill-speed {
   background: #f59e0b;
-  color: #111;
+  color: #111827;
+  font-weight: 800;
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+.pill-btn {
+  background: var(--btn-bg);
+  color: var(--btn-fg);
+  border: 1px solid var(--btn-border);
+  border-radius: 4px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* ==================== Expanded MTool Workbench ==================== */
+.mt-window {
+  width: 100vw;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--win-bg);
+  color: var(--fg);
+  font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+  font-size: 12.5px;
+  overflow: hidden;
+  user-select: none;
+  position: relative;
+  border: 1px solid var(--title-border);
+  box-sizing: border-box;
+}
+
+/* Titlebar */
+.mt-titlebar {
+  height: 30px;
+  flex-shrink: 0;
+  background: var(--title-bg);
+  color: var(--title-fg);
+  border-bottom: 1px solid var(--title-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 6px 0 8px;
+  gap: 8px;
+}
+
+.mt-title-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.mt-brand-icon {
+  font-size: 14px;
   font-weight: 700;
 }
-.cw-icon-btn {
+
+.mt-title-text {
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mt-conn-chip {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: rgba(100, 116, 139, 0.25);
+  color: inherit;
+  flex-shrink: 0;
+}
+
+.mt-conn-chip.online {
+  background: #f59e0b;
+  color: #111827;
+}
+
+.mt-conn-chip.ready {
+  background: #16a34a;
+  color: #ffffff;
+}
+
+.mt-speed-chip {
+  font-size: 11px;
+  font-weight: 800;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: #f59e0b;
+  color: #111827;
+  flex-shrink: 0;
+}
+
+.mt-title-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.tb-btn {
+  height: 21px;
+  padding: 0 7px;
+  font-size: 11px;
+  border-radius: 3px;
+  border: 1px solid rgba(100, 116, 139, 0.45);
+  background: rgba(255, 255, 255, 0.22);
+  color: var(--title-fg);
+  cursor: pointer;
+}
+
+.tb-btn:hover {
+  background: rgba(255, 255, 255, 0.42);
+}
+
+.tb-btn.active {
+  background: #2563eb;
+  border-color: #1d4ed8;
+  color: #ffffff;
+}
+
+.tb-icon-btn {
   width: 24px;
   height: 22px;
-  border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  background: rgba(255, 255, 255, 0.08);
-  color: #fff;
-  cursor: pointer;
-  padding: 0;
-  font-weight: 700;
-}
-.cw-icon-btn:hover {
-  background: rgba(255, 255, 255, 0.2);
-}
-.cw-conn-bar {
-  padding: 4px 10px;
-  font-size: 11px;
-  background: rgba(255, 255, 255, 0.03);
-  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
-}
-.cw-ok {
-  color: #6ee7b7;
-}
-.cw-wait {
-  color: #94a3b8;
-}
-.cw-tabs {
-  display: flex;
-  background: #141926;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
-}
-.cw-tab {
-  flex: 1;
-  padding: 7px 4px;
   border: none;
   background: transparent;
-  color: #9eb0cc;
+  color: var(--title-fg);
+  font-size: 12px;
   cursor: pointer;
+  border-radius: 3px;
+}
+
+.tb-icon-btn:hover {
+  background: rgba(0, 0, 0, 0.14);
+}
+
+.tb-icon-btn.close:hover {
+  background: #dc2626;
+  color: #ffffff;
+}
+
+/* Single-Row Flat Tabs */
+.mt-tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  padding: 4px 8px 3px;
+  background: var(--tab-bar-bg);
+  border-bottom: 1px solid var(--panel-border);
+  flex-shrink: 0;
+  overflow-x: auto;
+}
+
+.mt-tab {
+  padding: 3px 10px;
   font-size: 12px;
-  font-weight: 600;
-  border-bottom: 2px solid transparent;
-}
-.cw-tab.on {
-  color: #fff;
-  border-bottom-color: #60a5fa;
-  background: rgba(96, 165, 250, 0.1);
-}
-.cw-body {
-  flex: 1;
-  overflow-y: auto;
-  padding: 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.cw-sec {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  padding: 9px;
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-}
-.cw-sec-title {
-  font-size: 11px;
-  color: #93c5fd;
-  font-weight: 700;
-}
-.cw-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.cw-right {
-  margin-left: auto;
-}
-.cw-grid2 {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 6px;
-}
-.cw-toggle,
-.cw-btn,
-.cw-chip,
-.cw-mini {
-  border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  background: rgba(255, 255, 255, 0.07);
-  color: #e8edf7;
+  font-weight: 500;
+  background: var(--tab-bg);
+  color: var(--tab-fg);
+  border: 1px solid var(--tab-border);
+  border-radius: 2px;
   cursor: pointer;
-  font-size: 12px;
-  padding: 5px 8px;
-}
-.cw-toggle.on,
-.cw-chip.on {
-  background: rgba(59, 130, 246, 0.34);
-  border-color: #60a5fa;
-  color: #fff;
-  font-weight: 600;
-}
-.cw-mini {
-  padding: 2px 6px;
-  font-size: 11px;
-}
-.cw-toggle:hover,
-.cw-btn:hover,
-.cw-chip:hover,
-.cw-mini:hover {
-  background: rgba(255, 255, 255, 0.16);
-}
-.cw-input,
-.cw-num {
-  background: #0a0d14;
-  border: 1px solid rgba(255, 255, 255, 0.2);
-  border-radius: 6px;
-  color: #fff;
-  padding: 4px 7px;
-  font-size: 12px;
-  user-select: text;
-}
-.cw-input {
-  flex: 1;
-  min-width: 80px;
-}
-.cw-num {
-  width: 68px;
-}
-.cw-check {
+  white-space: nowrap;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  cursor: pointer;
-}
-.cw-muted {
-  color: #94a3b8;
-  font-size: 11px;
-}
-.cw-empty {
-  padding: 24px 8px;
-  text-align: center;
-  color: #94a3b8;
-}
-.cw-stat-list {
-  display: flex;
-  flex-direction: column;
   gap: 4px;
 }
-.cw-stat-row {
+
+.mt-tab:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.mt-tab.active {
+  background: var(--tab-active-bg);
+  color: var(--tab-active-fg);
+  border-color: var(--tab-active-bg);
+  font-weight: 700;
+}
+
+.tab-badge {
+  background: #f59e0b;
+  color: #111827;
+  font-size: 10px;
+  font-weight: 800;
+  padding: 0 4px;
+  border-radius: 8px;
+}
+
+/* Main Body */
+.mt-body {
+  flex: 1;
+  min-height: 0;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* ==================== Home Tab ==================== */
+.home-layout {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  height: 100%;
+  overflow-y: auto;
+}
+
+.mt-row {
   display: flex;
   align-items: center;
-  gap: 5px;
-  padding: 3px 0;
-  border-bottom: 1px dashed rgba(255, 255, 255, 0.07);
+  gap: 6px;
+  min-height: 26px;
 }
-.cw-stat-row span {
-  flex: 1;
+
+.mt-row-wrap {
+  flex-wrap: wrap;
+}
+
+.mt-row-footer {
+  margin-top: auto;
+  padding-top: 6px;
+  border-top: 1px solid var(--panel-border);
+}
+
+.row-label {
+  font-size: 12.5px;
+  color: var(--fg);
+  white-space: nowrap;
+}
+
+.row-label.strong {
+  font-weight: 700;
+}
+
+.row-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--panel-border);
+  margin: 0 2px;
+}
+
+/* Flat MTool Controls */
+.mt-btn {
+  height: 24px;
+  padding: 0 9px;
+  font-size: 12px;
+  background: var(--btn-bg);
+  color: var(--btn-fg);
+  border: 1px solid var(--btn-border);
+  border-radius: 3px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.mt-btn:hover {
+  background: var(--btn-hover);
+}
+
+.mt-btn:active {
+  transform: translateY(1px);
+}
+
+.mt-btn.mini {
+  height: 21px;
+  padding: 0 6px;
   font-size: 11.5px;
 }
-.cw-list {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
+
+.mt-btn.btn-active {
+  background: var(--btn-active-bg);
+  color: var(--btn-active-fg);
+  border-color: var(--btn-active-bg);
 }
-.cw-list-row {
-  display: flex;
+
+.mt-btn.btn-locked {
+  background: var(--btn-lock-bg);
+  color: var(--btn-lock-fg);
+  border-color: var(--btn-lock-bg);
+  font-weight: 700;
+}
+
+.mt-input {
+  height: 24px;
+  padding: 0 6px;
+  font-size: 12px;
+  background: var(--input-bg);
+  color: var(--input-fg);
+  border: 1px solid var(--input-border);
+  border-radius: 3px;
+  box-sizing: border-box;
+  outline: none;
+}
+
+.mt-input:focus {
+  border-color: var(--accent);
+}
+
+.w-gold {
+  width: 108px;
+}
+
+.w-lock {
+  width: 140px;
+}
+
+.w-tiny {
+  width: 56px;
+  text-align: center;
+}
+
+.w-cell {
+  width: 64px;
+  height: 21px;
+}
+
+.w-var {
+  width: 148px;
+  height: 21px;
+}
+
+.flex-1 {
+  flex: 1;
+  min-width: 120px;
+}
+
+.mt-chk {
+  display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 4px;
-  border-radius: 5px;
-  background: rgba(255, 255, 255, 0.035);
+  cursor: pointer;
+  font-size: 12.5px;
+  white-space: nowrap;
+  padding-right: 4px;
 }
-.cw-name {
+
+.mt-chk input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  accent-color: #2563eb;
+  cursor: pointer;
+  margin: 0;
+}
+
+/* God Mode Matrix */
+.god-box {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  padding: 9px 12px;
+  background: var(--panel-bg);
+  border: 1px solid var(--panel-border);
+  border-radius: 4px;
+}
+
+.god-title {
+  font-size: 13px;
+  font-weight: 700;
+  white-space: nowrap;
+  min-width: 84px;
+}
+
+.god-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
   flex: 1;
-  min-width: 0;
+}
+
+.god-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.god-stat {
+  width: 72px;
+  font-weight: 700;
+  font-family: Consolas, monospace;
+}
+
+.god-val-label {
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+
+.loc-readout {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ==================== Tables & Lists ==================== */
+.table-page {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  height: 100%;
+  min-height: 0;
+}
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.count-hint {
+  font-size: 11.5px;
+  color: var(--fg-muted);
+  margin-left: auto;
+}
+
+.data-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  background: var(--panel-bg);
+  border: 1px solid var(--panel-border);
+  border-radius: 4px;
+}
+
+.mt-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.mt-table th {
+  position: sticky;
+  top: 0;
+  background: var(--table-head-bg);
+  color: var(--fg);
+  text-align: left;
+  padding: 5px 8px;
+  font-weight: 600;
+  border-bottom: 1px solid var(--panel-border);
+  z-index: 1;
+}
+
+.mt-table td {
+  padding: 4px 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  vertical-align: middle;
+}
+
+.mt-table tbody tr:nth-child(even) {
+  background: var(--table-row-alt);
+}
+
+.mt-table tbody tr:hover {
+  background: var(--table-row-hover);
+}
+
+.row-highlight {
+  background: rgba(56, 189, 248, 0.2) !important;
+}
+
+.cell-name {
+  font-weight: 500;
+}
+
+.cell-desc {
+  color: var(--fg-muted);
+  max-width: 280px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mono {
+  font-family: Consolas, "Cascadia Mono", monospace;
+}
+
+.inline-edit,
+.btn-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.empty-cell {
+  text-align: center;
+  padding: 24px 8px !important;
+  color: var(--fg-muted);
+}
+
+/* ==================== Actors Split Page ==================== */
+.split-page {
+  display: flex;
+  gap: 8px;
+  height: 100%;
+  min-height: 0;
+}
+
+.side-list {
+  width: 188px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel-bg);
+  border: 1px solid var(--panel-border);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.side-title {
+  padding: 6px 8px;
+  font-weight: 700;
+  background: var(--table-head-bg);
+  border-bottom: 1px solid var(--panel-border);
+}
+
+.side-scroll {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.side-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  background: transparent;
+  color: var(--fg);
+  border: none;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  cursor: pointer;
+  text-align: left;
+  font-size: 12px;
+}
+
+.side-item:hover {
+  background: var(--table-row-hover);
+}
+
+.side-item.active {
+  background: var(--btn-active-bg);
+  color: #ffffff;
+}
+
+.side-name {
+  flex: 1;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 11.5px;
 }
-.cw-count {
-  min-width: 26px;
-  text-align: right;
-  color: #93c5fd;
+
+.party-tag {
+  font-size: 10px;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: #16a34a;
+  color: #ffffff;
+}
+
+.actor-panel {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px;
+  background: var(--panel-bg);
+  border: 1px solid var(--panel-border);
+  border-radius: 4px;
+  overflow-y: auto;
+}
+
+.actor-header {
+  font-size: 14px;
   font-weight: 700;
-  font-size: 11.5px;
 }
-.cw-toast {
+
+.actor-vitals {
+  font-size: 12px;
+  color: var(--fg-muted);
+  margin-right: auto;
+}
+
+.params-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.param-card {
+  padding: 7px 9px;
+  border: 1px solid var(--panel-border);
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.14);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.param-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+}
+
+.param-ctrl {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* ==================== Maps Split ==================== */
+.maps-split {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 1.25fr 1fr;
+  gap: 8px;
+}
+
+/* ==================== Locks Page ==================== */
+.locks-list {
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.lock-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lock-sec-title {
+  font-weight: 700;
+  font-size: 12.5px;
+  border-bottom: 1px solid var(--panel-border);
+  padding-bottom: 3px;
+}
+
+.lock-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 4px;
+  background: var(--btn-lock-bg);
+  color: var(--btn-lock-fg);
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.lock-chip button {
+  background: transparent;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+  font-weight: 800;
+}
+
+.muted-note {
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+
+/* ==================== Debug Page ==================== */
+.debug-page {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  height: 100%;
+  min-height: 0;
+}
+
+.debug-box {
+  padding: 8px 10px;
+  background: var(--panel-bg);
+  border: 1px solid var(--panel-border);
+  border-radius: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.event-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px 12px;
+  font-size: 12px;
+}
+
+.event-params {
+  grid-column: 1 / -1;
+  color: var(--fg-muted);
+  word-break: break-all;
+}
+
+.js-input {
+  width: 100%;
+  resize: vertical;
+  padding: 6px 8px;
+  background: var(--input-bg);
+  color: var(--input-fg);
+  border: 1px solid var(--input-border);
+  border-radius: 3px;
+  font-size: 12px;
+  box-sizing: border-box;
+  outline: none;
+}
+
+.js-output {
+  flex: 1;
+  min-height: 80px;
+  margin: 0;
+  padding: 8px;
+  background: rgba(0, 0, 0, 0.35);
+  color: #d1fae5;
+  border-radius: 3px;
+  font-size: 11.5px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: text;
+}
+
+.js-output.err {
+  color: #fecaca;
+}
+
+/* ==================== Toast ==================== */
+.mt-toast {
   position: absolute;
-  left: 50%;
+  right: 12px;
   bottom: 10px;
-  transform: translateX(-50%);
-  padding: 4px 12px;
-  border-radius: 999px;
-  background: rgba(15, 23, 42, 0.96);
-  border: 1px solid #60a5fa;
-  color: #fff;
-  font-size: 11px;
+  padding: 5px 12px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.92);
+  color: #f8fafc;
+  border: 1px solid rgba(56, 189, 248, 0.5);
+  font-size: 12px;
+  font-weight: 600;
   pointer-events: none;
-  white-space: nowrap;
+  z-index: 99;
 }
 </style>

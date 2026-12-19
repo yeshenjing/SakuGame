@@ -1,6 +1,6 @@
 /*:
  * @target MZ MV
- * @plugindesc SakuGame 无界面游戏桥接插件（配合 SakuGame 独立修改器悬浮窗 + 左 Ctrl 加速）v2.0
+ * @plugindesc SakuGame 无界面游戏桥接插件（MTool 风格独立修改器窗口 + 左 Ctrl 加速）v3.0
  * @author SakuGame
  * @param bridgePort
  * @text 桥接端口
@@ -30,8 +30,8 @@
     } catch (_) {}
     var port = parseInt(raw.bridgePort, 10);
     if (!isFinite(port) || port <= 0) port = 0;
-    var rate = parseInt(raw.speedRate, 10);
-    if (!isFinite(rate) || rate < 2 || rate > 10) rate = 3;
+    var rate = parseFloat(raw.speedRate);
+    if (!isFinite(rate) || rate < 1 || rate > 20) rate = 3;
     return {
       bridgePort: port,
       sessionToken: String(raw.sessionToken || ""),
@@ -45,25 +45,131 @@
     ctrlSpeedup: params.ctrlSpeedup,
     speedRate: params.speedRate,
     alwaysSpeed: false,
-    godMode: false,
-    oneHitKill: false,
-    noEncounter: false,
+    moveSpeedAdd: 0,
+    expRate: 1,
+    fontSizeOffset: 0,
     noClip: false,
-    fastMove: false,
+    clickTeleport: false,
+    encounterEnabled: true,
+    unlockEquip: false,
+    unlockChoices: false,
+    touchMove: true,
+    oneHitKill: false,
+    hpLock: false,
+    hpLockVal: 9999,
+    hpLockMax: true,
+    mpLock: false,
+    mpLockVal: 9999,
+    mpLockMax: true,
+    tpLock: false,
+    tpLockVal: 100,
+    tpLockMax: true,
     leftCtrlHeld: false,
+  };
+
+  var locks = {
+    gold: null,
+    switches: {},
+    variables: {},
   };
 
   var pendingQueryResult = null;
   var pendingToast = null;
 
   function getActiveSpeed() {
-    if (state.alwaysSpeed) return state.speedRate;
-    if (state.ctrlSpeedup && state.leftCtrlHeld) return state.speedRate;
+    var r = Math.max(1, Math.min(20, Math.round(state.speedRate || 1)));
+    if (state.alwaysSpeed) return r;
+    if (state.ctrlSpeedup && state.leftCtrlHeld) return Math.max(2, r);
     return 1;
   }
 
   function isGameReady() {
-    return !!(window.$gameParty && window.$gameActors && window.$gameSwitches && window.$gameVariables);
+    return !!(
+      window.$gameParty &&
+      window.$gameActors &&
+      window.$gameSwitches &&
+      window.$gameVariables &&
+      window.$gameSystem &&
+      window.$gamePlayer
+    );
+  }
+
+  function currentSceneName() {
+    try {
+      if (window.SceneManager && SceneManager._scene && SceneManager._scene.constructor) {
+        return SceneManager._scene.constructor.name || "";
+      }
+    } catch (_) {}
+    return "";
+  }
+
+  function currentMapName() {
+    try {
+      if (window.$gameMap && window.$dataMapInfos) {
+        var mid = $gameMap.mapId();
+        var info = $dataMapInfos[mid];
+        if (info && info.name) return String(info.name);
+      }
+    } catch (_) {}
+    return "";
+  }
+
+  function targetLockValue(actor, kind) {
+    if (kind === "hp") {
+      return state.hpLockMax ? Math.max(1, actor.mhp || 1) : Math.max(0, Math.min(actor.mhp || 999999, state.hpLockVal));
+    }
+    if (kind === "mp") {
+      return state.mpLockMax ? Math.max(0, actor.mmp || 0) : Math.max(0, Math.min(actor.mmp || 999999, state.mpLockVal));
+    }
+    var maxTp = typeof actor.maxTp === "function" ? actor.maxTp() : 100;
+    return state.tpLockMax ? maxTp : Math.max(0, Math.min(maxTp, state.tpLockVal));
+  }
+
+  function applyContinuousLocks() {
+    if (!isGameReady()) return;
+    try {
+      if (locks.gold !== null && isFinite(locks.gold)) {
+        var curGold = $gameParty.gold();
+        if (curGold !== locks.gold) {
+          $gameParty.gainGold(locks.gold - curGold);
+        }
+      }
+      var swKeys = Object.keys(locks.switches);
+      for (var i = 0; i < swKeys.length; i++) {
+        var swId = parseInt(swKeys[i], 10);
+        var swWant = !!locks.switches[swKeys[i]];
+        if (isFinite(swId) && $gameSwitches.value(swId) !== swWant) {
+          $gameSwitches.setValue(swId, swWant);
+        }
+      }
+      var varKeys = Object.keys(locks.variables);
+      for (var j = 0; j < varKeys.length; j++) {
+        var varId = parseInt(varKeys[j], 10);
+        var varWant = locks.variables[varKeys[j]];
+        if (isFinite(varId) && $gameVariables.value(varId) !== varWant) {
+          $gameVariables.setValue(varId, varWant);
+        }
+      }
+      if (state.hpLock || state.mpLock || state.tpLock) {
+        var members = $gameParty.members();
+        for (var m = 0; m < members.length; m++) {
+          var actor = members[m];
+          if (!actor) continue;
+          if (state.hpLock) {
+            var wantHp = targetLockValue(actor, "hp");
+            if (actor.hp !== wantHp) actor._hp = wantHp;
+          }
+          if (state.mpLock) {
+            var wantMp = targetLockValue(actor, "mp");
+            if (actor.mp !== wantMp) actor._mp = wantMp;
+          }
+          if (state.tpLock) {
+            var wantTp = targetLockValue(actor, "tp");
+            if (actor.tp !== wantTp) actor._tp = wantTp;
+          }
+        }
+      }
+    } catch (_) {}
   }
 
   // -------------------------------------------------------------------------
@@ -97,17 +203,24 @@
   // -------------------------------------------------------------------------
 
   var hooksInstalled = false;
+  var lockFrameTick = 0;
   function installHooks() {
     if (hooksInstalled) return;
     if (!window.SceneManager || !window.Game_Player || !window.Game_Battler) return;
     hooksInstalled = true;
 
+    // 1. Speedup + periodic continuous locks
     if (typeof SceneManager.updateScene === "function") {
       var origUpdateScene = SceneManager.updateScene;
       var inExtraTick = false;
       SceneManager.updateScene = function () {
         origUpdateScene.call(this);
         if (inExtraTick) return;
+        lockFrameTick++;
+        if (lockFrameTick >= 10) {
+          lockFrameTick = 0;
+          applyContinuousLocks();
+        }
         var speed = getActiveSpeed();
         if (speed <= 1) return;
         inExtraTick = true;
@@ -123,11 +236,13 @@
       };
     }
 
+    // 2. God Mode HP / MP / TP Locks
     if (Game_Battler.prototype.gainHp) {
       var origGainHp = Game_Battler.prototype.gainHp;
       Game_Battler.prototype.gainHp = function (value) {
-        if (state.godMode && this.isActor && this.isActor() && value < 0) {
-          value = 0;
+        if (state.hpLock && this.isActor && this.isActor()) {
+          this._hp = targetLockValue(this, "hp");
+          return;
         }
         return origGainHp.call(this, value);
       };
@@ -135,8 +250,8 @@
     if (Game_Battler.prototype.setHp) {
       var origSetHp = Game_Battler.prototype.setHp;
       Game_Battler.prototype.setHp = function (hp) {
-        if (state.godMode && this.isActor && this.isActor() && hp < 1) {
-          hp = Math.max(1, this.mhp || 1);
+        if (state.hpLock && this.isActor && this.isActor()) {
+          hp = targetLockValue(this, "hp");
         }
         return origSetHp.call(this, hp);
       };
@@ -144,13 +259,43 @@
     if (Game_Battler.prototype.gainMp) {
       var origGainMp = Game_Battler.prototype.gainMp;
       Game_Battler.prototype.gainMp = function (value) {
-        if (state.godMode && this.isActor && this.isActor() && value < 0) {
-          value = 0;
+        if (state.mpLock && this.isActor && this.isActor()) {
+          this._mp = targetLockValue(this, "mp");
+          return;
         }
         return origGainMp.call(this, value);
       };
     }
+    if (Game_Battler.prototype.setMp) {
+      var origSetMp = Game_Battler.prototype.setMp;
+      Game_Battler.prototype.setMp = function (mp) {
+        if (state.mpLock && this.isActor && this.isActor()) {
+          mp = targetLockValue(this, "mp");
+        }
+        return origSetMp.call(this, mp);
+      };
+    }
+    if (Game_Battler.prototype.gainTp) {
+      var origGainTp = Game_Battler.prototype.gainTp;
+      Game_Battler.prototype.gainTp = function (value) {
+        if (state.tpLock && this.isActor && this.isActor()) {
+          this._tp = targetLockValue(this, "tp");
+          return;
+        }
+        return origGainTp.call(this, value);
+      };
+    }
+    if (Game_Battler.prototype.setTp) {
+      var origSetTp = Game_Battler.prototype.setTp;
+      Game_Battler.prototype.setTp = function (tp) {
+        if (state.tpLock && this.isActor && this.isActor()) {
+          tp = targetLockValue(this, "tp");
+        }
+        return origSetTp.call(this, tp);
+      };
+    }
 
+    // 3. One-Hit Kill
     if (window.Game_Action && Game_Action.prototype.executeHpDamage) {
       var origExecHp = Game_Action.prototype.executeHpDamage;
       Game_Action.prototype.executeHpDamage = function (target, value) {
@@ -171,14 +316,16 @@
       };
     }
 
+    // 4. Encounter Toggle
     if (Game_Player.prototype.executeEncounter) {
       var origEncounter = Game_Player.prototype.executeEncounter;
       Game_Player.prototype.executeEncounter = function () {
-        if (state.noEncounter) return false;
+        if (!state.encounterEnabled) return false;
         return origEncounter.call(this);
       };
     }
 
+    // 5. No-Clip (Through)
     if (Game_Player.prototype.isDebugThrough) {
       var origThrough = Game_Player.prototype.isDebugThrough;
       Game_Player.prototype.isDebugThrough = function () {
@@ -187,18 +334,122 @@
       };
     }
 
+    // 6. Move Speed Bonus
     if (Game_Player.prototype.realMoveSpeed) {
       var origMoveSpeed = Game_Player.prototype.realMoveSpeed;
       Game_Player.prototype.realMoveSpeed = function () {
         var base = origMoveSpeed.call(this);
-        return state.fastMove ? Math.min(6.5, base + 1.5) : base;
+        var bonus = Number(state.moveSpeedAdd) || 0;
+        if (bonus === 0) return base;
+        return Math.max(1, Math.min(8, base + bonus));
+      };
+    }
+
+    // 7. Click Teleport & Touch Move Toggle
+    if (window.Scene_Map && Scene_Map.prototype.processMapTouch) {
+      var origProcessMapTouch = Scene_Map.prototype.processMapTouch;
+      Scene_Map.prototype.processMapTouch = function () {
+        if (state.clickTeleport && window.TouchInput && TouchInput.isTriggered()) {
+          if (window.$gameMap && window.$gamePlayer) {
+            var tx = $gameMap.canvasToMapX(TouchInput.x);
+            var ty = $gameMap.canvasToMapY(TouchInput.y);
+            if ($gameMap.isValid(tx, ty)) {
+              $gamePlayer.locate(tx, ty);
+              if (window.$gameTemp && $gameTemp.clearDestination) {
+                $gameTemp.clearDestination();
+              }
+              return;
+            }
+          }
+        }
+        if (!state.touchMove) {
+          return;
+        }
+        return origProcessMapTouch.call(this);
+      };
+    }
+
+    // 8. Unlock Equip Slots
+    if (window.Game_BattlerBase) {
+      if (Game_BattlerBase.prototype.isEquipTypeLocked) {
+        var origEqLocked = Game_BattlerBase.prototype.isEquipTypeLocked;
+        Game_BattlerBase.prototype.isEquipTypeLocked = function (etypeId) {
+          if (state.unlockEquip) return false;
+          return origEqLocked.call(this, etypeId);
+        };
+      }
+      if (Game_BattlerBase.prototype.isEquipTypeSealed) {
+        var origEqSealed = Game_BattlerBase.prototype.isEquipTypeSealed;
+        Game_BattlerBase.prototype.isEquipTypeSealed = function (etypeId) {
+          if (state.unlockEquip) return false;
+          return origEqSealed.call(this, etypeId);
+        };
+      }
+    }
+
+    // 9. Unlock Choices
+    if (window.Window_ChoiceList && Window_ChoiceList.prototype.isCommandEnabled) {
+      var origChoiceEnabled = Window_ChoiceList.prototype.isCommandEnabled;
+      Window_ChoiceList.prototype.isCommandEnabled = function (index) {
+        if (state.unlockChoices) return true;
+        return origChoiceEnabled.call(this, index);
+      };
+    }
+
+    // 10. EXP Multiplier
+    if (window.Game_Actor && Game_Actor.prototype.finalExpRate) {
+      var origFinalExpRate = Game_Actor.prototype.finalExpRate;
+      Game_Actor.prototype.finalExpRate = function () {
+        var rate = Number(state.expRate);
+        if (!isFinite(rate) || rate < 0) rate = 1;
+        return origFinalExpRate.call(this) * rate;
+      };
+    }
+
+    // 11. Font Size Adjustment (MV & MZ)
+    if (window.Game_System && Game_System.prototype.mainFontSize) {
+      var origMainFontSize = Game_System.prototype.mainFontSize;
+      Game_System.prototype.mainFontSize = function () {
+        var base = origMainFontSize.call(this);
+        var off = parseInt(state.fontSizeOffset, 10) || 0;
+        return Math.max(10, Math.min(48, base + off));
+      };
+    }
+    if (window.Window_Base && Window_Base.prototype.standardFontSize) {
+      var origStdFontSize = Window_Base.prototype.standardFontSize;
+      Window_Base.prototype.standardFontSize = function () {
+        var base = origStdFontSize.call(this);
+        var off = parseInt(state.fontSizeOffset, 10) || 0;
+        return Math.max(10, Math.min(48, base + off));
       };
     }
   }
 
   // -------------------------------------------------------------------------
-  // Command Execution from SakuGame Standalone Cheat Window
+  // Snapshot Collection
   // -------------------------------------------------------------------------
+
+  function buildLocksSummary() {
+    var swList = [];
+    var swNames = window.$dataSystem && $dataSystem.switches ? $dataSystem.switches : [];
+    var swKeys = Object.keys(locks.switches);
+    for (var i = 0; i < swKeys.length; i++) {
+      var id = parseInt(swKeys[i], 10);
+      swList.push({ id: id, name: swNames[id] || "", value: !!locks.switches[swKeys[i]] });
+    }
+    var varList = [];
+    var varNames = window.$dataSystem && $dataSystem.variables ? $dataSystem.variables : [];
+    var varKeys = Object.keys(locks.variables);
+    for (var j = 0; j < varKeys.length; j++) {
+      var vid = parseInt(varKeys[j], 10);
+      varList.push({ id: vid, name: varNames[vid] || "", value: locks.variables[varKeys[j]] });
+    }
+    return {
+      gold: locks.gold,
+      switches: swList,
+      variables: varList,
+    };
+  }
 
   function collectSnapshot() {
     var ready = isGameReady();
@@ -216,20 +467,34 @@
         if (!a) continue;
         var pArr = [];
         for (var p = 0; p < 8; p++) pArr.push(a.param(p));
+        var clsName = "";
+        try {
+          if (a.currentClass && a.currentClass()) clsName = a.currentClass().name || "";
+        } catch (_) {}
         actors.push({
           id: a.actorId(),
           name: a.name(),
+          class_name: clsName,
           in_party: !!partyIds[a.actorId()],
           level: a.level,
           max_level: a.maxLevel(),
+          exp: typeof a.currentExp === "function" ? a.currentExp() : 0,
           hp: a.hp,
           mhp: a.mhp,
           mp: a.mp,
           mmp: a.mmp,
+          tp: a.tp || 0,
           params: pArr,
         });
       }
     }
+
+    var menuEnabled = ready ? !!$gameSystem.isMenuEnabled() : true;
+    var saveEnabled = ready ? !!$gameSystem.isSaveEnabled() : true;
+    var formationEnabled = ready ? !!$gameSystem.isFormationEnabled() : true;
+    var showFollowers = ready && $gamePlayer.followers ? !!$gamePlayer.followers().isVisible() : true;
+    var alwaysDash = window.ConfigManager ? !!ConfigManager.alwaysDash : false;
+
     var snap = {
       token: params.sessionToken,
       ready: ready,
@@ -237,16 +502,44 @@
       active_speed: getActiveSpeed(),
       in_battle: ready ? !!$gameParty.inBattle() : false,
       gold: ready ? $gameParty.gold() : 0,
+      map_id: ready && window.$gameMap ? $gameMap.mapId() : 0,
+      map_name: ready ? currentMapName() : "",
+      player_x: ready ? $gamePlayer.x : 0,
+      player_y: ready ? $gamePlayer.y : 0,
+      scene_name: currentSceneName(),
       actors: actors,
+      locks: buildLocksSummary(),
       toggles: {
         ctrlSpeedup: state.ctrlSpeedup,
         speedRate: state.speedRate,
         alwaysSpeed: state.alwaysSpeed,
-        godMode: state.godMode,
+        moveSpeedAdd: state.moveSpeedAdd,
+        expRate: state.expRate,
+        fontSizeOffset: state.fontSizeOffset,
+        godMode: state.hpLock,
         oneHitKill: state.oneHitKill,
-        noEncounter: state.noEncounter,
+        noEncounter: !state.encounterEnabled,
+        encounterEnabled: state.encounterEnabled,
         noClip: state.noClip,
-        fastMove: state.fastMove,
+        fastMove: state.moveSpeedAdd > 0,
+        clickTeleport: state.clickTeleport,
+        menuEnabled: menuEnabled,
+        saveEnabled: saveEnabled,
+        formationEnabled: formationEnabled,
+        showFollowers: showFollowers,
+        alwaysDash: alwaysDash,
+        unlockEquip: state.unlockEquip,
+        unlockChoices: state.unlockChoices,
+        touchMove: state.touchMove,
+        hpLock: state.hpLock,
+        hpLockVal: state.hpLockVal,
+        hpLockMax: state.hpLockMax,
+        mpLock: state.mpLock,
+        mpLockVal: state.mpLockVal,
+        mpLockMax: state.mpLockMax,
+        tpLock: state.tpLock,
+        tpLockVal: state.tpLockVal,
+        tpLockMax: state.tpLockMax,
       },
     };
     if (pendingQueryResult) {
@@ -260,24 +553,200 @@
     return snap;
   }
 
+  // -------------------------------------------------------------------------
+  // Command Execution from SakuGame MTool-Style Standalone Window
+  // -------------------------------------------------------------------------
+
   function runCommand(cmd) {
     if (!cmd || !cmd.type) return;
     try {
       switch (cmd.type) {
         case "setToggle": {
           var k = cmd.key;
+          var v = cmd.value;
           if (k === "speedRate") {
-            var r = parseInt(cmd.value, 10);
-            if (isFinite(r) && r >= 2 && r <= 10) state.speedRate = r;
+            var r = parseFloat(v);
+            if (isFinite(r) && r >= 1 && r <= 20) state.speedRate = Math.round(r);
+          } else if (k === "moveSpeedAdd") {
+            var ms = parseFloat(v);
+            if (isFinite(ms) && ms >= -3 && ms <= 5) state.moveSpeedAdd = ms;
+          } else if (k === "expRate") {
+            var er = parseFloat(v);
+            if (isFinite(er) && er >= 0 && er <= 1000) state.expRate = er;
+          } else if (k === "fontSizeOffset") {
+            var fo = parseInt(v, 10);
+            if (isFinite(fo) && fo >= -12 && fo <= 16) state.fontSizeOffset = fo;
+          } else if (k === "hpLockVal" || k === "mpLockVal" || k === "tpLockVal") {
+            var lvNum = parseInt(v, 10);
+            if (isFinite(lvNum) && lvNum >= 0) state[k] = lvNum;
+          } else if (k === "godMode") {
+            state.hpLock = !!v;
+            state.mpLock = !!v;
+          } else if (k === "noEncounter") {
+            state.encounterEnabled = !v;
+          } else if (k === "fastMove") {
+            state.moveSpeedAdd = v ? 1.5 : 0;
+          } else if (k === "menuEnabled") {
+            if (isGameReady()) {
+              if (v) $gameSystem.enableMenu();
+              else $gameSystem.disableMenu();
+            }
+          } else if (k === "saveEnabled") {
+            if (isGameReady()) {
+              if (v) $gameSystem.enableSave();
+              else $gameSystem.disableSave();
+            }
+          } else if (k === "formationEnabled") {
+            if (isGameReady()) {
+              if (v) $gameSystem.enableFormation();
+              else $gameSystem.disableFormation();
+            }
+          } else if (k === "showFollowers") {
+            if (isGameReady() && $gamePlayer.followers) {
+              if (v) $gamePlayer.followers().show();
+              else $gamePlayer.followers().hide();
+            }
+          } else if (k === "alwaysDash") {
+            if (window.ConfigManager) {
+              ConfigManager.alwaysDash = !!v;
+            }
           } else if (Object.prototype.hasOwnProperty.call(state, k)) {
-            state[k] = !!cmd.value;
+            state[k] = !!v;
+          }
+          applyContinuousLocks();
+          break;
+        }
+
+        // --- SceneManager.push ---
+        case "pushScene": {
+          if (!window.SceneManager) break;
+          var sc = String(cmd.scene || "");
+          if (sc === "Pop") {
+            SceneManager.pop();
+            pendingToast = "已弹出当前场景";
+            break;
+          }
+          var ctor = window["Scene_" + sc];
+          if (typeof ctor === "function") {
+            if (sc !== "Title" && sc !== "Options" && !isGameReady()) {
+              pendingToast = "请先进入游戏存档";
+              break;
+            }
+            SceneManager.push(ctor);
+            pendingToast = "已打开 Scene_" + sc;
+          } else {
+            pendingToast = "当前游戏不包含 Scene_" + sc;
           }
           break;
         }
+
+        // --- Error / Softlock Recovery ---
+        case "clearPictures": {
+          if (window.$gameScreen && $gameScreen.clearPictures) {
+            $gameScreen.clearPictures();
+            pendingToast = "已清除屏幕所有图片";
+          }
+          break;
+        }
+        case "clearCurrentEvent": {
+          if (window.$gameMap && $gameMap._interpreter) {
+            $gameMap._interpreter.clear();
+          }
+          if (window.$gameMessage && $gameMessage.clear) {
+            $gameMessage.clear();
+          }
+          pendingToast = "已清除当前卡住的事件";
+          break;
+        }
+        case "clearMoveRoute": {
+          if (window.$gamePlayer) {
+            $gamePlayer._moveRouteForcing = false;
+            $gamePlayer._moveRoute = null;
+          }
+          if (window.$gameMap && typeof $gameMap.events === "function") {
+            var evs = $gameMap.events();
+            for (var ei = 0; ei < evs.length; ei++) {
+              if (evs[ei]) {
+                evs[ei]._moveRouteForcing = false;
+              }
+            }
+          }
+          pendingToast = "已清除强制移动路径";
+          break;
+        }
+        case "closeAllWindows": {
+          if (window.$gameMessage && $gameMessage.clear) {
+            $gameMessage.clear();
+          }
+          if (window.SceneManager && SceneManager._scene && SceneManager._scene._windowLayer) {
+            var ch = SceneManager._scene._windowLayer.children || [];
+            for (var wi = 0; wi < ch.length; wi++) {
+              if (ch[wi] && typeof ch[wi].close === "function") {
+                try { ch[wi].close(); } catch (_) {}
+              }
+            }
+          }
+          pendingToast = "已关闭当前界面窗口";
+          break;
+        }
+        case "gotoTitle": {
+          if (window.SceneManager && window.Scene_Title) {
+            SceneManager.goto(Scene_Title);
+            pendingToast = "已返回标题画面";
+          }
+          break;
+        }
+        case "gotoMap": {
+          if (window.SceneManager && window.Scene_Map && isGameReady()) {
+            SceneManager.goto(Scene_Map);
+            pendingToast = "已切回地图场景";
+          } else {
+            pendingToast = "请先进入游戏存档";
+          }
+          break;
+        }
+        case "fadeInScreen": {
+          if (window.$gameScreen) {
+            if (typeof $gameScreen.startFadeIn === "function") $gameScreen.startFadeIn(1);
+            $gameScreen._brightness = 255;
+          }
+          if (window.SceneManager && SceneManager._scene && typeof SceneManager._scene.startFadeIn === "function") {
+            try { SceneManager._scene.startFadeIn(1, false); } catch (_) {}
+          }
+          pendingToast = "已强制淡入恢复画面";
+          break;
+        }
+        case "fixErrorFreeze": {
+          try {
+            if (window.Graphics) {
+              Graphics._errorShowed = false;
+              if (Graphics._errorPrinter) Graphics._errorPrinter.innerHTML = "";
+              if (Graphics._canvas) Graphics._canvas.style.opacity = "1";
+              if (Graphics._canvas) Graphics._canvas.style.filter = "";
+            }
+            if (window.$gameMessage && $gameMessage.clear) $gameMessage.clear();
+            if (window.$gameMap && $gameMap._interpreter) $gameMap._interpreter.clear();
+            if (window.$gamePlayer) {
+              $gamePlayer._moveRouteForcing = false;
+              $gamePlayer._moveRoute = null;
+            }
+            if (window.SceneManager) {
+              SceneManager._stopped = false;
+              if (typeof SceneManager.resume === "function") SceneManager.resume();
+              else if (typeof SceneManager.requestUpdate === "function") SceneManager.requestUpdate();
+            }
+            pendingToast = "已执行报错/卡死恢复";
+          } catch (ferr) {
+            pendingToast = "恢复异常：" + (ferr && ferr.message ? ferr.message : String(ferr));
+          }
+          break;
+        }
+
+        // --- Battle Controls ---
         case "healAll": {
           if (!isGameReady()) { pendingToast = "请先进入游戏存档"; break; }
-          var ms = $gameParty.members();
-          for (var i = 0; i < ms.length; i++) ms[i].recoverAll();
+          var msAll = $gameParty.members();
+          for (var hi = 0; hi < msAll.length; hi++) msAll[hi].recoverAll();
           pendingToast = "全队已恢复满状态";
           break;
         }
@@ -286,10 +755,65 @@
             pendingToast = "当前不在战斗中";
             break;
           }
-          var enemies = $gameTroop.aliveMembers();
-          for (var e = 0; e < enemies.length; e++) enemies[e].setHp(0);
+          var enemiesW = $gameTroop.aliveMembers();
+          for (var ew = 0; ew < enemiesW.length; ew++) enemiesW[ew].setHp(0);
           if (typeof BattleManager.checkBattleEnd === "function") BattleManager.checkBattleEnd();
           pendingToast = "已触发战斗胜利";
+          break;
+        }
+        case "escapeBattle": {
+          if (!isGameReady() || !$gameParty.inBattle() || !window.BattleManager) {
+            pendingToast = "当前不在战斗中";
+            break;
+          }
+          if (typeof BattleManager.processAbort === "function") {
+            BattleManager.processAbort();
+          } else if (window.SceneManager) {
+            SceneManager.pop();
+          }
+          pendingToast = "已强制逃跑退出战斗";
+          break;
+        }
+        case "enemiesHp1": {
+          if (!isGameReady() || !$gameParty.inBattle()) { pendingToast = "当前不在战斗中"; break; }
+          var en1 = $gameTroop.aliveMembers();
+          for (var e1 = 0; e1 < en1.length; e1++) en1[e1].setHp(1);
+          pendingToast = "全部敌人 HP 已设为 1";
+          break;
+        }
+        case "enemiesHpMax": {
+          if (!isGameReady() || !$gameParty.inBattle()) { pendingToast = "当前不在战斗中"; break; }
+          var enM = $gameTroop.members();
+          for (var eM = 0; eM < enM.length; eM++) enM[eM].setHp(enM[eM].mhp);
+          pendingToast = "全部敌人 HP 已回满";
+          break;
+        }
+        case "partyHp1": {
+          if (!isGameReady()) { pendingToast = "请先进入游戏存档"; break; }
+          state.hpLock = false;
+          var p1 = $gameParty.members();
+          for (var pi1 = 0; pi1 < p1.length; pi1++) p1[pi1].setHp(1);
+          pendingToast = "全队 HP 已设为 1";
+          break;
+        }
+        case "partyHp0": {
+          if (!isGameReady()) { pendingToast = "请先进入游戏存档"; break; }
+          state.hpLock = false;
+          var p0 = $gameParty.members();
+          for (var pi0 = 0; pi0 < p0.length; pi0++) p0[pi0].setHp(0);
+          pendingToast = "全队 HP 已清零";
+          break;
+        }
+        case "loseBattle": {
+          if (!isGameReady() || !$gameParty.inBattle() || !window.BattleManager) {
+            pendingToast = "当前不在战斗中";
+            break;
+          }
+          state.hpLock = false;
+          var pl = $gameParty.members();
+          for (var pil = 0; pil < pl.length; pil++) pl[pil].setHp(0);
+          if (typeof BattleManager.checkBattleEnd === "function") BattleManager.checkBattleEnd();
+          pendingToast = "已触发战斗失败";
           break;
         }
         case "forceSave": {
@@ -301,18 +825,14 @@
           }
           break;
         }
-        case "gotoTitle": {
-          if (window.SceneManager && window.Scene_Title) {
-            SceneManager.goto(Scene_Title);
-            pendingToast = "已返回标题画面";
-          }
-          break;
-        }
+
+        // --- Gold & Locks ---
         case "setGold": {
           if (!isGameReady()) { pendingToast = "请先进入游戏存档"; break; }
           var gVal = parseInt(cmd.value, 10);
           if (isFinite(gVal)) {
             $gameParty.gainGold(gVal - $gameParty.gold());
+            if (locks.gold !== null) locks.gold = $gameParty.gold();
             pendingToast = "金钱已设为 " + $gameParty.gold();
           }
           break;
@@ -322,10 +842,63 @@
           var gAdd = parseInt(cmd.delta, 10);
           if (isFinite(gAdd)) {
             $gameParty.gainGold(gAdd);
+            if (locks.gold !== null) locks.gold = $gameParty.gold();
             pendingToast = "当前金钱：" + $gameParty.gold();
           }
           break;
         }
+        case "setLock": {
+          var lkind = cmd.kind;
+          if (lkind === "gold") {
+            if (cmd.enabled) {
+              var gv = parseInt(cmd.value, 10);
+              locks.gold = isFinite(gv) ? gv : (isGameReady() ? $gameParty.gold() : 0);
+              pendingToast = "已锁定金钱为 " + locks.gold;
+            } else {
+              locks.gold = null;
+              pendingToast = "已解除金钱锁定";
+            }
+          } else if (lkind === "switch") {
+            var lsid = parseInt(cmd.id, 10);
+            if (isFinite(lsid) && lsid >= 1) {
+              if (cmd.enabled) {
+                var sv = cmd.value !== undefined ? !!cmd.value : (isGameReady() ? !!$gameSwitches.value(lsid) : false);
+                locks.switches[String(lsid)] = sv;
+                pendingToast = "已锁定开关 #" + lsid + " = " + (sv ? "ON" : "OFF");
+              } else {
+                delete locks.switches[String(lsid)];
+                pendingToast = "已解锁开关 #" + lsid;
+              }
+            }
+          } else if (lkind === "variable") {
+            var lvid = parseInt(cmd.id, 10);
+            if (isFinite(lvid) && lvid >= 1) {
+              if (cmd.enabled) {
+                var vv = cmd.value !== undefined ? cmd.value : (isGameReady() ? $gameVariables.value(lvid) : 0);
+                var nvv = Number(vv);
+                locks.variables[String(lvid)] = vv !== "" && isFinite(nvv) ? nvv : vv;
+                pendingToast = "已锁定变量 #" + lvid + " = " + locks.variables[String(lvid)];
+              } else {
+                delete locks.variables[String(lvid)];
+                pendingToast = "已解锁变量 #" + lvid;
+              }
+            }
+          }
+          applyContinuousLocks();
+          break;
+        }
+        case "clearAllLocks": {
+          locks.gold = null;
+          locks.switches = {};
+          locks.variables = {};
+          state.hpLock = false;
+          state.mpLock = false;
+          state.tpLock = false;
+          pendingToast = "已清除全部数据锁定";
+          break;
+        }
+
+        // --- Actor Operations ---
         case "setActorLevel": {
           if (!isGameReady()) break;
           var a = $gameActors.actor(parseInt(cmd.actorId, 10));
@@ -347,12 +920,31 @@
           }
           break;
         }
+        case "setActorExp": {
+          if (!isGameReady()) break;
+          var ae = $gameActors.actor(parseInt(cmd.actorId, 10));
+          var expVal = parseInt(cmd.exp, 10);
+          if (ae && isFinite(expVal) && expVal >= 0 && typeof ae.changeExp === "function") {
+            ae.changeExp(expVal, false);
+            pendingToast = ae.name() + " 经验已设为 " + expVal;
+          }
+          break;
+        }
         case "healActor": {
           if (!isGameReady()) break;
           var ah = $gameActors.actor(parseInt(cmd.actorId, 10));
           if (ah) {
             ah.recoverAll();
             pendingToast = ah.name() + " 状态已回满";
+          }
+          break;
+        }
+        case "clearActorStates": {
+          if (!isGameReady()) break;
+          var acs = $gameActors.actor(parseInt(cmd.actorId, 10));
+          if (acs && typeof acs.clearStates === "function") {
+            acs.clearStates();
+            pendingToast = acs.name() + " 异常状态已清空";
           }
           break;
         }
@@ -379,25 +971,70 @@
           if (ap && isFinite(pidx) && isFinite(padd)) {
             ap.addParam(pidx, padd);
             if (pidx === 0 || pidx === 1) ap.recoverAll();
-            pendingToast = "属性已 +" + padd;
+            pendingToast = ap.name() + " 属性已变更 " + (padd >= 0 ? "+" + padd : padd);
           }
           break;
         }
+        case "setActorParam": {
+          if (!isGameReady()) break;
+          var ap2 = $gameActors.actor(parseInt(cmd.actorId, 10));
+          var pidx2 = parseInt(cmd.paramIndex, 10);
+          var target2 = parseInt(cmd.value, 10);
+          if (ap2 && isFinite(pidx2) && isFinite(target2)) {
+            var cur2 = ap2.param(pidx2);
+            ap2.addParam(pidx2, target2 - cur2);
+            if (pidx2 === 0 || pidx2 === 1) ap2.recoverAll();
+            pendingToast = ap2.name() + " 属性已设为 " + ap2.param(pidx2);
+          }
+          break;
+        }
+        case "togglePartyMember": {
+          if (!isGameReady()) break;
+          var pmId = parseInt(cmd.actorId, 10);
+          if (isFinite(pmId) && pmId >= 1) {
+            if (cmd.inParty) {
+              $gameParty.addActor(pmId);
+              pendingToast = "角色 #" + pmId + " 已加入队伍";
+            } else {
+              $gameParty.removeActor(pmId);
+              pendingToast = "角色 #" + pmId + " 已移出队伍";
+            }
+          }
+          break;
+        }
+
+        // --- Items / Armors / Weapons ---
         case "queryItems": {
           var sub = cmd.subTab || "items";
           var dbArr =
             sub === "weapons" ? window.$dataWeapons : sub === "armors" ? window.$dataArmors : window.$dataItems;
           var q = String(cmd.query || "").trim().toLowerCase();
+          var ownedOnly = !!cmd.ownedOnly;
           var rows = [];
           var total = 0;
           if (isGameReady() && dbArr) {
             for (var ii = 1; ii < dbArr.length; ii++) {
               var item = dbArr[ii];
               if (!item || !item.name) continue;
-              if (q && item.name.toLowerCase().indexOf(q) === -1 && String(item.id).indexOf(q) === -1) continue;
+              var cntNum = $gameParty.numItems(item);
+              if (ownedOnly && cntNum <= 0) continue;
+              if (
+                q &&
+                item.name.toLowerCase().indexOf(q) === -1 &&
+                String(item.id).indexOf(q) === -1 &&
+                String(item.description || "").toLowerCase().indexOf(q) === -1
+              ) {
+                continue;
+              }
               total++;
-              if (rows.length < 120) {
-                rows.push({ id: item.id, name: item.name, count: $gameParty.numItems(item) });
+              if (rows.length < 300) {
+                rows.push({
+                  id: item.id,
+                  name: item.name,
+                  count: cntNum,
+                  price: item.price || 0,
+                  desc: String(item.description || "").replace(/\r?\n/g, " "),
+                });
               }
             }
           }
@@ -413,6 +1050,19 @@
           var delta = parseInt(cmd.delta, 10);
           if (dbArr2 && dbArr2[iid] && isFinite(delta)) {
             $gameParty.gainItem(dbArr2[iid], delta);
+          }
+          break;
+        }
+        case "setItemCount": {
+          if (!isGameReady()) break;
+          var subS = cmd.subTab || "items";
+          var dbArrS =
+            subS === "weapons" ? window.$dataWeapons : subS === "armors" ? window.$dataArmors : window.$dataItems;
+          var iidS = parseInt(cmd.id, 10);
+          var wantS = parseInt(cmd.count, 10);
+          if (dbArrS && dbArrS[iidS] && isFinite(wantS) && wantS >= 0) {
+            var curS = $gameParty.numItems(dbArrS[iidS]);
+            $gameParty.gainItem(dbArrS[iidS], wantS - curS);
           }
           break;
         }
@@ -436,6 +1086,8 @@
           pendingToast = "已为 " + added + " 项各增加 " + delta3;
           break;
         }
+
+        // --- Switches & Variables ---
         case "queryFlags": {
           var fsub = cmd.subTab || "switches";
           var isSw = fsub === "switches";
@@ -454,8 +1106,11 @@
               }
               if (fq && fname.toLowerCase().indexOf(fq) === -1 && String(fi).indexOf(fq) === -1) continue;
               ftotal++;
-              if (frows.length < 120) {
-                frows.push({ id: fi, name: fname, value: fval });
+              if (frows.length < 300) {
+                var isLocked = isSw
+                  ? Object.prototype.hasOwnProperty.call(locks.switches, String(fi))
+                  : Object.prototype.hasOwnProperty.call(locks.variables, String(fi));
+                frows.push({ id: fi, name: fname, value: fval, locked: isLocked });
               }
             }
           }
@@ -467,6 +1122,9 @@
           var swId = parseInt(cmd.id, 10);
           if (isFinite(swId) && swId >= 1) {
             $gameSwitches.setValue(swId, !!cmd.value);
+            if (Object.prototype.hasOwnProperty.call(locks.switches, String(swId))) {
+              locks.switches[String(swId)] = !!cmd.value;
+            }
             pendingToast = "开关 #" + swId + " → " + (cmd.value ? "ON" : "OFF");
           }
           break;
@@ -479,8 +1137,213 @@
             var numV = Number(rawV);
             var finalV = rawV !== "" && isFinite(numV) ? numV : rawV;
             $gameVariables.setValue(varId, finalV);
+            if (Object.prototype.hasOwnProperty.call(locks.variables, String(varId))) {
+              locks.variables[String(varId)] = finalV;
+            }
             pendingToast = "变量 #" + varId + " → " + finalV;
           }
+          break;
+        }
+
+        // --- Maps & Teleport ---
+        case "queryMaps": {
+          var mq = String(cmd.query || "").trim().toLowerCase();
+          var mrows = [];
+          var mtotal = 0;
+          if (window.$dataMapInfos) {
+            for (var mi = 1; mi < $dataMapInfos.length; mi++) {
+              var minfo = $dataMapInfos[mi];
+              if (!minfo) continue;
+              var mname = minfo.name || ("Map " + minfo.id);
+              if (mq && mname.toLowerCase().indexOf(mq) === -1 && String(minfo.id).indexOf(mq) === -1) continue;
+              mtotal++;
+              if (mrows.length < 400) {
+                mrows.push({ id: minfo.id, name: mname, parent_id: minfo.parentId || 0 });
+              }
+            }
+          }
+          var curEvents = [];
+          if (isGameReady() && window.$gameMap && typeof $gameMap.events === "function") {
+            var mapEvs = $gameMap.events();
+            for (var mei = 0; mei < mapEvs.length && curEvents.length < 120; mei++) {
+              var evObj = mapEvs[mei];
+              if (!evObj) continue;
+              var evData = typeof evObj.event === "function" ? evObj.event() : null;
+              curEvents.push({
+                id: evObj.eventId(),
+                name: evData && evData.name ? evData.name : ("Event #" + evObj.eventId()),
+                x: evObj.x,
+                y: evObj.y,
+              });
+            }
+          }
+          pendingQueryResult = {
+            req_id: cmd.reqId || 0,
+            kind: "maps",
+            sub_tab: "maps",
+            total: mtotal,
+            rows: mrows,
+            map_events: curEvents,
+          };
+          break;
+        }
+        case "teleportMap": {
+          if (!isGameReady()) { pendingToast = "请先进入游戏存档"; break; }
+          var tMap = parseInt(cmd.mapId, 10);
+          var tX = parseInt(cmd.x, 10);
+          var tY = parseInt(cmd.y, 10);
+          if (!isFinite(tMap) || tMap < 1) tMap = $gameMap.mapId();
+          if (!isFinite(tX) || tX < 0) tX = 1;
+          if (!isFinite(tY) || tY < 0) tY = 1;
+          if (tMap === $gameMap.mapId()) {
+            $gamePlayer.locate(tX, tY);
+          } else {
+            $gamePlayer.reserveTransfer(tMap, tX, tY, 2, 0);
+            if (window.SceneManager && window.Scene_Map && !(SceneManager._scene instanceof Scene_Map)) {
+              SceneManager.goto(Scene_Map);
+            }
+          }
+          pendingToast = "已传送至地图 #" + tMap + " (" + tX + ", " + tY + ")";
+          break;
+        }
+
+        // --- Common Events ---
+        case "queryCommonEvents": {
+          var ceq = String(cmd.query || "").trim().toLowerCase();
+          var cerows = [];
+          var cetotal = 0;
+          if (window.$dataCommonEvents) {
+            for (var ci = 1; ci < $dataCommonEvents.length; ci++) {
+              var ce = $dataCommonEvents[ci];
+              if (!ce) continue;
+              var cname = ce.name || "";
+              if (!cname && !ceq) continue;
+              if (ceq && cname.toLowerCase().indexOf(ceq) === -1 && String(ce.id).indexOf(ceq) === -1) continue;
+              cetotal++;
+              if (cerows.length < 300) {
+                cerows.push({
+                  id: ce.id,
+                  name: cname || ("公共事件 #" + ce.id),
+                  trigger: ce.trigger || 0,
+                  switch_id: ce.switchId || 0,
+                });
+              }
+            }
+          }
+          pendingQueryResult = {
+            req_id: cmd.reqId || 0,
+            kind: "commonEvents",
+            sub_tab: "commonEvents",
+            total: cetotal,
+            rows: cerows,
+          };
+          break;
+        }
+        case "runCommonEvent": {
+          if (!isGameReady() || !window.$gameTemp) { pendingToast = "请先进入游戏存档"; break; }
+          var ceId = parseInt(cmd.id, 10);
+          if (isFinite(ceId) && ceId >= 1) {
+            $gameTemp.reserveCommonEvent(ceId);
+            pendingToast = "已触发公共事件 #" + ceId;
+          }
+          break;
+        }
+
+        // --- Current Event Inspector & Debug ---
+        case "inspectCurrentEvent": {
+          var info = {
+            scene: currentSceneName(),
+            map_id: isGameReady() && window.$gameMap ? $gameMap.mapId() : 0,
+            map_name: currentMapName(),
+            player_x: isGameReady() ? $gamePlayer.x : 0,
+            player_y: isGameReady() ? $gamePlayer.y : 0,
+            running: false,
+            event_id: 0,
+            index: 0,
+            list_len: 0,
+            current_code: 0,
+            current_params: "",
+          };
+          if (isGameReady() && window.$gameMap && $gameMap._interpreter) {
+            var interp = $gameMap._interpreter;
+            info.running = typeof interp.isRunning === "function" ? !!interp.isRunning() : false;
+            info.event_id = interp._eventId || 0;
+            info.index = interp._index || 0;
+            info.list_len = interp._list ? interp._list.length : 0;
+            if (interp._list && interp._list[interp._index]) {
+              var curCmd = interp._list[interp._index];
+              info.current_code = curCmd.code || 0;
+              try {
+                info.current_params = JSON.stringify(curCmd.parameters || []).slice(0, 300);
+              } catch (_) {}
+            }
+          }
+          pendingQueryResult = {
+            req_id: cmd.reqId || 0,
+            kind: "eventInfo",
+            sub_tab: "debug",
+            total: 1,
+            rows: [info],
+          };
+          break;
+        }
+        case "openDevTools": {
+          try {
+            if (window.nw && nw.Window && typeof nw.Window.get === "function") {
+              nw.Window.get().showDevTools();
+              pendingToast = "已打开游戏开发者控制台 (DevTools)";
+            } else if (window.require) {
+              var gui = window.require("nw.gui");
+              if (gui && gui.Window) {
+                gui.Window.get().showDevTools();
+                pendingToast = "已打开游戏开发者控制台";
+              }
+            } else {
+              pendingToast = "当前运行环境不支持直接唤起 DevTools";
+            }
+          } catch (derr) {
+            pendingToast = "打开 DevTools 失败：" + (derr && derr.message ? derr.message : String(derr));
+          }
+          break;
+        }
+        case "resetBgm": {
+          try {
+            if (window.AudioManager) {
+              AudioManager.stopBgm();
+              if (isGameReady() && window.$gameMap && typeof $gameMap.autoplay === "function") {
+                $gameMap.autoplay();
+              }
+              pendingToast = "已重新初始化 BGM 播放";
+            }
+          } catch (_) {}
+          break;
+        }
+        case "evalJs": {
+          var codeStr = String(cmd.code || "");
+          var outStr = "";
+          var ok = true;
+          try {
+            var evalRes = (0, eval)(codeStr);
+            if (typeof evalRes === "undefined") outStr = "undefined";
+            else if (typeof evalRes === "string") outStr = evalRes;
+            else {
+              try {
+                outStr = JSON.stringify(evalRes, null, 2);
+              } catch (_) {
+                outStr = String(evalRes);
+              }
+            }
+          } catch (eErr) {
+            ok = false;
+            outStr = (eErr && eErr.stack) ? String(eErr.stack) : String(eErr);
+          }
+          pendingQueryResult = {
+            req_id: cmd.reqId || 0,
+            kind: "evalResult",
+            sub_tab: "debug",
+            total: 1,
+            rows: [{ ok: ok, output: String(outStr || "").slice(0, 4000) }],
+          };
           break;
         }
       }

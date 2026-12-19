@@ -227,6 +227,8 @@ pub fn run() {
             commands::cheat_set_window_compact,
             commands::cheat_live_state,
             commands::cheat_send_command,
+            commands::cheat_backup_saves,
+            commands::cheat_open_save_dir,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

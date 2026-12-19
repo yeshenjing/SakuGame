@@ -1028,30 +1028,62 @@ export interface LiveCheatToggles {
   ctrlSpeedup: boolean;
   speedRate: number;
   alwaysSpeed: boolean;
+  moveSpeedAdd: number;
+  expRate: number;
+  fontSizeOffset: number;
   godMode: boolean;
   oneHitKill: boolean;
   noEncounter: boolean;
+  encounterEnabled: boolean;
   noClip: boolean;
   fastMove: boolean;
+  clickTeleport: boolean;
+  menuEnabled: boolean;
+  saveEnabled: boolean;
+  formationEnabled: boolean;
+  showFollowers: boolean;
+  alwaysDash: boolean;
+  unlockEquip: boolean;
+  unlockChoices: boolean;
+  touchMove: boolean;
+  hpLock: boolean;
+  hpLockVal: number;
+  hpLockMax: boolean;
+  mpLock: boolean;
+  mpLockVal: number;
+  mpLockMax: boolean;
+  tpLock: boolean;
+  tpLockVal: number;
+  tpLockMax: boolean;
 }
 
 export interface LiveCheatActor {
   id: number;
   name: string;
+  class_name?: string;
   in_party: boolean;
   level: number;
   max_level: number;
+  exp?: number;
   hp: number;
   mhp: number;
   mp: number;
   mmp: number;
+  tp?: number;
   params: number[];
+}
+
+export interface LiveCheatLocks {
+  gold: number | null;
+  switches: Array<{ id: number; name: string; value: boolean }>;
+  variables: Array<{ id: number; name: string; value: unknown }>;
 }
 
 export interface LiveCheatSnapshot {
   bridge_port: number;
   game_id: number | null;
   game_title: string;
+  game_root: string;
   engine: string;
   connected: boolean;
   ready: boolean;
@@ -1059,15 +1091,27 @@ export interface LiveCheatSnapshot {
   active_speed: number;
   in_battle: boolean;
   gold: number;
+  map_id: number;
+  map_name: string;
+  player_x: number;
+  player_y: number;
+  scene_name: string;
   actors: LiveCheatActor[];
+  locks: LiveCheatLocks;
   toggles: LiveCheatToggles;
   query_result: {
     req_id: number;
-    kind: "items" | "flags";
+    kind: "items" | "flags" | "maps" | "commonEvents" | "eventInfo" | "evalResult";
     sub_tab: string;
     total: number;
-    rows: Array<{ id: number; name: string; count?: number; value?: unknown }>;
+    rows: Array<Record<string, unknown>>;
+    map_events?: Array<{ id: number; name: string; x: number; y: number }>;
   } | null;
   last_toast: string | null;
   toast_seq: number;
+}
+
+export interface CheatBackupResult {
+  backup_dir: string;
+  file_count: number;
 }
