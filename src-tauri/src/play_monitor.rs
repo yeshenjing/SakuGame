@@ -60,6 +60,8 @@ pub struct PlaySession {
     pub version_id: i64,
     /// 版本缓存目录（小写、反斜杠、带尾部 `\`），进程路径前缀匹配用
     pub root_prefix: String,
+    /// 物理规范路径前缀（用于兼容 `subst Z: F:\` 等虚拟盘映射）
+    pub alt_prefix: Option<String>,
     /// `starting` / `playing`
     pub status: &'static str,
     /// 会话创建时刻（`starting` 超时判定基准）
@@ -94,6 +96,7 @@ impl PlaySession {
         PlaySession {
             version_id,
             root_prefix,
+            alt_prefix: None,
             status: STATUS_STARTING,
             started: now,
             last_tick: now,
@@ -104,6 +107,11 @@ impl PlaySession {
             counted: false,
             start_timeout_secs: start_timeout_secs.max(MIN_START_TIMEOUT_SECS),
         }
+    }
+
+    pub fn with_alt_prefix(mut self, alt_prefix: Option<String>) -> Self {
+        self.alt_prefix = alt_prefix;
+        self
     }
 
     /// 未落盘的增量秒数
@@ -227,6 +235,23 @@ pub fn normalize_dir_prefix(path: &Path) -> String {
     }
     s.push('\\');
     s
+}
+
+/// 解析真实物理路径前缀（兼容 `subst Z: F:\` 虚拟盘：Win32 `QueryFullProcessImageNameW` 常返回真实盘符）
+pub fn canonical_dir_prefix(path: &Path) -> Option<String> {
+    let canon = std::fs::canonicalize(path).ok()?;
+    let raw = canon.to_string_lossy();
+    let stripped = raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| raw.strip_prefix(r"\\?\").map(|s| s.to_string()))
+        .unwrap_or_else(|| raw.to_string());
+    let norm = normalize_dir_prefix(Path::new(&stripped));
+    if norm.is_empty() {
+        None
+    } else {
+        Some(norm)
+    }
 }
 
 /// 进程镜像路径 → 比较口径（小写、反斜杠）
@@ -370,6 +395,11 @@ impl PlayMonitor {
         self.status(version_id) != STATUS_IDLE
     }
 
+    /// 当前活跃中的游玩会话数量
+    pub fn active_count(&self) -> usize {
+        self.inner.sessions.lock().map(|s| s.len()).unwrap_or(0)
+    }
+
     /// 互斥校验（三种入口共用口径）
     pub fn ensure_idle(&self, version_id: i64, busy: AppError) -> AppResult<()> {
         if self.busy(version_id) {
@@ -405,6 +435,7 @@ impl PlayMonitor {
     pub fn start_with_timeout(&self, version_id: i64, version_root: &Path, timeout_secs: i64) {
         let now = Instant::now();
         let prefix = normalize_dir_prefix(version_root);
+        let alt = canonical_dir_prefix(version_root).filter(|p| p != &prefix);
         {
             let mut sessions = match self.inner.sessions.lock() {
                 Ok(s) => s,
@@ -412,7 +443,7 @@ impl PlayMonitor {
             };
             sessions.insert(
                 version_id,
-                PlaySession::new(version_id, prefix, timeout_secs, now),
+                PlaySession::new(version_id, prefix, timeout_secs, now).with_alt_prefix(alt),
             );
         }
         self.emit(version_id, STATUS_STARTING, None);
@@ -456,7 +487,12 @@ impl PlayMonitor {
             let images = scan_image_paths();
             let mut finished: Vec<i64> = Vec::new();
             for (vid, session) in sessions.iter_mut() {
-                let alive = prefix_alive(&session.root_prefix, &images);
+                let alive = prefix_alive(&session.root_prefix, &images)
+                    || session
+                        .alt_prefix
+                        .as_deref()
+                        .map(|p| prefix_alive(p, &images))
+                        .unwrap_or(false);
                 let outcome = step(session, alive, now);
                 if outcome.add_secs > 0 || outcome.incr_count {
                     updates.push((*vid, outcome.add_secs, outcome.incr_count));

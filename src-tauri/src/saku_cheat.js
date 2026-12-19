@@ -1151,7 +1151,128 @@
           break;
         }
 
-        // --- Maps & Teleport ---
+        // --- Maps, Minimap (地图Ex) & Teleport ---
+        case "queryMinimap": {
+          if (!isGameReady() || !window.$gameMap) {
+            pendingQueryResult = {
+              req_id: cmd.reqId || 0,
+              kind: "minimap",
+              sub_tab: "minimap",
+              total: 0,
+              rows: [],
+            };
+            break;
+          }
+          var mw = $gameMap.width() || 0;
+          var mh = $gameMap.height() || 0;
+          var mid = $gameMap.mapId() || 0;
+          var gridChars = [];
+          if (mw > 0 && mh > 0 && mw * mh <= 62500) {
+            for (var gy = 0; gy < mh; gy++) {
+              for (var gx = 0; gx < mw; gx++) {
+                var mask = 0;
+                if ($gameMap.isPassable(gx, gy, 2)) mask |= 1;
+                if ($gameMap.isPassable(gx, gy, 4)) mask |= 2;
+                if ($gameMap.isPassable(gx, gy, 6)) mask |= 4;
+                if ($gameMap.isPassable(gx, gy, 8)) mask |= 8;
+                gridChars.push(mask.toString(16));
+              }
+            }
+          }
+          var evList = [];
+          if (typeof $gameMap.events === "function") {
+            var rawEvs = $gameMap.events();
+            for (var ei2 = 0; ei2 < rawEvs.length && evList.length < 500; ei2++) {
+              var ev2 = rawEvs[ei2];
+              if (!ev2) continue;
+              var eid2 = ev2.eventId();
+              var ed2 = typeof ev2.event === "function" ? ev2.event() : null;
+              var page2 = typeof ev2.page === "function" ? ev2.page() : null;
+              var hasTransfer = false;
+              if (page2 && Array.isArray(page2.list)) {
+                for (var li = 0; li < page2.list.length; li++) {
+                  if (page2.list[li] && page2.list[li].code === 201) {
+                    hasTransfer = true;
+                    break;
+                  }
+                }
+              }
+              var ssw = { A: false, B: false, C: false, D: false };
+              if (window.$gameSelfSwitches) {
+                ssw.A = !!$gameSelfSwitches.value([mid, eid2, "A"]);
+                ssw.B = !!$gameSelfSwitches.value([mid, eid2, "B"]);
+                ssw.C = !!$gameSelfSwitches.value([mid, eid2, "C"]);
+                ssw.D = !!$gameSelfSwitches.value([mid, eid2, "D"]);
+              }
+              evList.push({
+                id: eid2,
+                name: ed2 && ed2.name ? String(ed2.name) : "EV" + String(eid2),
+                note: ed2 && ed2.note ? String(ed2.note).slice(0, 240) : "",
+                x: ev2.x,
+                y: ev2.y,
+                erased: !!ev2._erased,
+                has_page: !!page2,
+                trigger: page2 ? (page2.trigger || 0) : -1,
+                has_transfer: hasTransfer,
+                self_switches: ssw,
+              });
+            }
+          }
+          pendingQueryResult = {
+            req_id: cmd.reqId || 0,
+            kind: "minimap",
+            sub_tab: "minimap",
+            total: evList.length,
+            rows: [
+              {
+                map_id: mid,
+                map_name: currentMapName(),
+                width: mw,
+                height: mh,
+                grid: gridChars.join(""),
+                events: evList,
+              },
+            ],
+          };
+          break;
+        }
+        case "setSelfSwitch": {
+          if (!isGameReady() || !window.$gameSelfSwitches) break;
+          var sMap = parseInt(cmd.mapId, 10) || $gameMap.mapId();
+          var sEv = parseInt(cmd.eventId, 10);
+          var sKey = String(cmd.key || "A");
+          if (isFinite(sEv) && sEv >= 1 && (sKey === "A" || sKey === "B" || sKey === "C" || sKey === "D")) {
+            $gameSelfSwitches.setValue([sMap, sEv, sKey], !!cmd.value);
+            pendingToast = "事件 #" + sEv + " 独立开关 " + sKey + " → " + (cmd.value ? "ON" : "OFF");
+          }
+          break;
+        }
+        case "toggleAllSelfSwitches": {
+          if (!isGameReady() || !window.$gameSelfSwitches) break;
+          var tMap = parseInt(cmd.mapId, 10) || $gameMap.mapId();
+          var tEv = parseInt(cmd.eventId, 10);
+          if (isFinite(tEv) && tEv >= 1) {
+            var ssKeys = ["A", "B", "C", "D"];
+            for (var ki = 0; ki < ssKeys.length; ki++) {
+              var curK = !!$gameSelfSwitches.value([tMap, tEv, ssKeys[ki]]);
+              $gameSelfSwitches.setValue([tMap, tEv, ssKeys[ki]], !curK);
+            }
+            pendingToast = "已切换事件 #" + tEv + " 全部独立开关";
+          }
+          break;
+        }
+        case "startMapEvent": {
+          if (!isGameReady() || !window.$gameMap) break;
+          var seId = parseInt(cmd.eventId, 10);
+          var seObj = isFinite(seId) ? $gameMap.event(seId) : null;
+          if (seObj && typeof seObj.start === "function") {
+            seObj.start();
+            pendingToast = "已触发地图事件 #" + seId;
+          } else {
+            pendingToast = "未找到地图事件 #" + seId;
+          }
+          break;
+        }
         case "queryMaps": {
           var mq = String(cmd.query || "").trim().toLowerCase();
           var mrows = [];

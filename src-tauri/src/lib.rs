@@ -80,9 +80,31 @@ pub fn run() {
             }
             let state = state::AppState::new(db);
             // v0.5.0：注入 play://state 事件出口并启动游玩监控 supervisor（无会话时休眠）
+            // 游戏启动运行后自动最小化 SakuGame 主窗口（独立修改器子窗口保持可见），全部游戏关闭后自动还原显示。
             let play_app = app.handle().clone();
+            let auto_minimized = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             state.play.attach(std::sync::Arc::new(move |ev| {
+                let status = ev.play_status.clone();
                 let _ = play_app.emit(play_monitor::EVENT_STATE, ev);
+                if status == play_monitor::STATUS_PLAYING {
+                    if let Some(win) = play_app.get_webview_window("main") {
+                        if !win.is_minimized().unwrap_or(false) {
+                            let _ = win.minimize();
+                            auto_minimized.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                } else if status == play_monitor::STATUS_IDLE {
+                    let remaining = play_app.state::<state::AppState>().play.active_count();
+                    if remaining == 0
+                        && auto_minimized.swap(false, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        if let Some(win) = play_app.get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                    }
+                }
             }));
             let engine = state.transfer.clone();
             app.manage(state);

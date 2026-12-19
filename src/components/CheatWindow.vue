@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, errorText } from "../api";
 import type { LiveCheatActor, LiveCheatSnapshot } from "../types";
@@ -109,7 +109,29 @@ const levelInput = ref("1");
 const expInput = ref("0");
 const paramDraft = ref<Record<number, string>>({});
 
-// Maps tab state
+// Maps & Minimap (地图Ex) tab state
+interface MinimapEvent {
+  id: number;
+  name: string;
+  note: string;
+  x: number;
+  y: number;
+  erased: boolean;
+  has_page: boolean;
+  trigger: number;
+  has_transfer: boolean;
+  self_switches: { A: boolean; B: boolean; C: boolean; D: boolean };
+}
+interface MinimapData {
+  map_id: number;
+  map_name: string;
+  width: number;
+  height: number;
+  grid: string;
+  events: MinimapEvent[];
+}
+
+const mapSubView = ref<"minimap" | "list">("minimap");
 const mapSearch = ref("");
 const mapRows = ref<Array<{ id: number; name: string; parent_id: number }>>([]);
 const mapTotal = ref(0);
@@ -117,6 +139,14 @@ const mapEvents = ref<Array<{ id: number; name: string; x: number; y: number }>>
 const tpMapId = ref("1");
 const tpX = ref("1");
 const tpY = ref("1");
+
+const minimapData = ref<MinimapData | null>(null);
+const minimapCanvas = ref<HTMLCanvasElement | null>(null);
+const minimapTilePx = ref<number>(0);
+const minimapEventSearch = ref("");
+const selectedEventId = ref<number | null>(null);
+const hoverInfo = ref("");
+let lastMinimapMapId = 0;
 
 // Common Events tab state
 const ceSearch = ref("");
@@ -243,6 +273,249 @@ function requestMaps() {
   void sendCmd({ type: "queryMaps", reqId: rid, query: mapSearch.value });
 }
 
+function requestMinimap() {
+  const rid = ++reqSeq;
+  void sendCmd({ type: "queryMinimap", reqId: rid });
+}
+
+const filteredMinimapEvents = computed<MinimapEvent[]>(() => {
+  const evs = minimapData.value?.events ?? [];
+  const q = minimapEventSearch.value.trim().toLowerCase();
+  if (!q) return evs;
+  return evs.filter(
+    (e) =>
+      e.name.toLowerCase().includes(q) ||
+      String(e.id).includes(q) ||
+      e.note.toLowerCase().includes(q),
+  );
+});
+
+const selectedMinimapEvent = computed<MinimapEvent | null>(() => {
+  const evs = minimapData.value?.events ?? [];
+  if (!evs.length || selectedEventId.value === null) return null;
+  return evs.find((e) => e.id === selectedEventId.value) ?? null;
+});
+
+function computeTileSize(w: number, h: number): number {
+  if (minimapTilePx.value > 0) return minimapTilePx.value;
+  if (w <= 0 || h <= 0) return 16;
+  const fitW = Math.floor(560 / w);
+  const fitH = Math.floor(296 / h);
+  return Math.max(10, Math.min(26, Math.min(fitW, fitH)));
+}
+
+function drawMinimap() {
+  const canvas = minimapCanvas.value;
+  const data = minimapData.value;
+  if (!canvas || !data || data.width <= 0 || data.height <= 0) return;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+
+  const w = data.width;
+  const h = data.height;
+  const ts = computeTileSize(w, h);
+  if (canvas.width !== w * ts) canvas.width = w * ts;
+  if (canvas.height !== h * ts) canvas.height = h * ts;
+
+  const isDark = theme.value === "dark";
+  const wallColor = isDark ? "#0d131d" : "#0b253d";
+  const floorColor = isDark ? "#233952" : "#16809a";
+  const gridColor = isDark ? "rgba(148,163,184,0.14)" : "rgba(255,255,255,0.14)";
+  const edgeColor = isDark ? "#05080f" : "#061726";
+
+  ctx.fillStyle = wallColor;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  const grid = data.grid || "";
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = y * w + x;
+      const mask = parseInt(grid[idx] || "0", 16) || 0;
+      const px = x * ts;
+      const py = y * ts;
+      if (mask > 0) {
+        ctx.fillStyle = floorColor;
+        ctx.fillRect(px, py, ts, ts);
+      }
+      ctx.strokeStyle = gridColor;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(px + 0.5, py + 0.5, ts - 1, ts - 1);
+
+      if (mask > 0 && mask < 15) {
+        ctx.strokeStyle = edgeColor;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        if ((mask & 8) === 0) {
+          ctx.moveTo(px, py + 1);
+          ctx.lineTo(px + ts, py + 1);
+        }
+        if ((mask & 1) === 0) {
+          ctx.moveTo(px, py + ts - 1);
+          ctx.lineTo(px + ts, py + ts - 1);
+        }
+        if ((mask & 2) === 0) {
+          ctx.moveTo(px + 1, py);
+          ctx.lineTo(px + 1, py + ts);
+        }
+        if ((mask & 4) === 0) {
+          ctx.moveTo(px + ts - 1, py);
+          ctx.lineTo(px + ts - 1, py + ts);
+        }
+        ctx.stroke();
+      }
+    }
+  }
+
+  // Draw map events as numbered circles (MTool 地图Ex style)
+  const r = Math.max(4, Math.min(ts * 0.42, 11));
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = `700 ${Math.max(8, Math.min(11, Math.floor(ts * 0.52)))}px Consolas, sans-serif`;
+
+  for (const ev of data.events) {
+    if (ev.erased && ev.id !== selectedEventId.value) continue;
+    const cx = ev.x * ts + ts / 2;
+    const cy = ev.y * ts + ts / 2;
+    const isSel = ev.id === selectedEventId.value;
+    ctx.beginPath();
+    ctx.arc(cx, cy, isSel ? r + 1.5 : r, 0, Math.PI * 2);
+    if (isSel) {
+      ctx.fillStyle = "#facc15";
+    } else if (ev.has_transfer) {
+      ctx.fillStyle = "#34d399";
+    } else if (ev.has_page) {
+      ctx.fillStyle = "#f8fafc";
+    } else {
+      ctx.fillStyle = "rgba(203,213,225,0.45)";
+    }
+    ctx.fill();
+    ctx.lineWidth = isSel ? 2 : 1.2;
+    ctx.strokeStyle = isSel ? "#ffffff" : "#0f172a";
+    ctx.stroke();
+
+    if (ts >= 13) {
+      ctx.fillStyle = "#0f172a";
+      ctx.fillText(String(ev.id), cx, cy + 0.5);
+    }
+  }
+
+  // Draw live player marker
+  if (snapshot.value && snapshot.value.ready && snapshot.value.map_id === data.map_id) {
+    const px = snapshot.value.player_x * ts + ts / 2;
+    const py = snapshot.value.player_y * ts + ts / 2;
+    ctx.beginPath();
+    ctx.arc(px, py, Math.max(4.5, r + 1), 0, Math.PI * 2);
+    ctx.fillStyle = "#c084fc";
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = "#ffffff";
+    ctx.stroke();
+    if (ts >= 13) {
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText("P", px, py + 0.5);
+    }
+  }
+}
+
+function tileFromMouseEvent(e: MouseEvent): { tx: number; ty: number } | null {
+  const canvas = minimapCanvas.value;
+  const data = minimapData.value;
+  if (!canvas || !data || data.width <= 0 || data.height <= 0) return null;
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = canvas.width / rect.width;
+  const scaleY = canvas.height / rect.height;
+  const ts = computeTileSize(data.width, data.height);
+  const tx = Math.floor(((e.clientX - rect.left) * scaleX) / ts);
+  const ty = Math.floor(((e.clientY - rect.top) * scaleY) / ts);
+  if (tx < 0 || ty < 0 || tx >= data.width || ty >= data.height) return null;
+  return { tx, ty };
+}
+
+function onMinimapMove(e: MouseEvent) {
+  const pos = tileFromMouseEvent(e);
+  const data = minimapData.value;
+  if (!pos || !data) {
+    hoverInfo.value = "";
+    return;
+  }
+  const ev = data.events.find((x) => !x.erased && x.x === pos.tx && x.y === pos.ty);
+  if (ev) {
+    hoverInfo.value = `事件 #${ev.id} ${ev.name} (${pos.tx}, ${pos.ty}) · 单击查看 / 双击传送`;
+  } else {
+    hoverInfo.value = `坐标 (${pos.tx}, ${pos.ty}) · 点击瞬移至此`;
+  }
+}
+
+function onMinimapClick(e: MouseEvent) {
+  const pos = tileFromMouseEvent(e);
+  const data = minimapData.value;
+  if (!pos || !data) return;
+  const ev = data.events.find((x) => !x.erased && x.x === pos.tx && x.y === pos.ty);
+  if (ev) {
+    selectedEventId.value = ev.id;
+    void nextTick(drawMinimap);
+  } else {
+    teleportTo(data.map_id, pos.tx, pos.ty);
+  }
+}
+
+function onMinimapDblClick(e: MouseEvent) {
+  const pos = tileFromMouseEvent(e);
+  const data = minimapData.value;
+  if (!pos || !data) return;
+  teleportTo(data.map_id, pos.tx, pos.ty);
+}
+
+function adjustMinimapZoom(delta: number) {
+  const data = minimapData.value;
+  if (delta === 0) {
+    minimapTilePx.value = 0;
+  } else {
+    const base = data ? computeTileSize(data.width, data.height) : 16;
+    minimapTilePx.value = Math.max(8, Math.min(34, base + delta));
+  }
+  void nextTick(drawMinimap);
+}
+
+function toggleEventSelfSwitch(ev: MinimapEvent | null, key: "A" | "B" | "C" | "D") {
+  if (!ev) return;
+  const mapId = minimapData.value?.map_id || snapshot.value?.map_id || 1;
+  const nextVal = !ev.self_switches[key];
+  ev.self_switches[key] = nextVal;
+  void sendCmd({ type: "setSelfSwitch", mapId, eventId: ev.id, key, value: nextVal });
+}
+
+function toggleAllEventSelfSwitches(ev: MinimapEvent | null) {
+  if (!ev) return;
+  const mapId = minimapData.value?.map_id || snapshot.value?.map_id || 1;
+  ev.self_switches.A = !ev.self_switches.A;
+  ev.self_switches.B = !ev.self_switches.B;
+  ev.self_switches.C = !ev.self_switches.C;
+  ev.self_switches.D = !ev.self_switches.D;
+  void sendCmd({ type: "toggleAllSelfSwitches", mapId, eventId: ev.id });
+}
+
+function teleportToSelectedEvent() {
+  const ev = selectedMinimapEvent.value;
+  if (!ev) return;
+  teleportTo(minimapData.value?.map_id || snapshot.value?.map_id || 1, ev.x, ev.y);
+}
+
+function triggerSelectedEvent() {
+  const ev = selectedMinimapEvent.value;
+  if (!ev) return;
+  void sendCmd({ type: "startMapEvent", eventId: ev.id });
+}
+
+function mapEventTriggerLabel(t: number): string {
+  if (t === 0) return "按键触发";
+  if (t === 1) return "玩家接触";
+  if (t === 2) return "事件接触";
+  if (t === 3) return "自动执行";
+  if (t === 4) return "并行处理";
+  return "无激活页";
+}
+
 function requestCommonEvents() {
   const rid = ++reqSeq;
   void sendCmd({ type: "queryCommonEvents", reqId: rid, query: ceSearch.value });
@@ -268,7 +541,8 @@ watch(activeTab, (tab) => {
     flagSearch.value = "";
     requestFlags(tab);
   } else if (tab === "maps") {
-    requestMaps();
+    if (mapSubView.value === "minimap") requestMinimap();
+    else requestMaps();
   } else if (tab === "commonEvents") {
     requestCommonEvents();
   } else if (tab === "debug") {
@@ -304,6 +578,15 @@ async function pollLive() {
       showToast(snap.last_toast);
     }
 
+    if (activeTab.value === "maps" && mapSubView.value === "minimap" && snap.ready) {
+      if (snap.map_id > 0 && snap.map_id !== lastMinimapMapId) {
+        lastMinimapMapId = snap.map_id;
+        requestMinimap();
+      } else if (minimapData.value && minimapData.value.map_id === snap.map_id) {
+        drawMinimap();
+      }
+    }
+
     if (snap.query_result && snap.query_result.req_id > lastProcessedReqId) {
       lastProcessedReqId = snap.query_result.req_id;
       const qr = snap.query_result;
@@ -330,6 +613,31 @@ async function pollLive() {
         const vd: Record<number, string> = {};
         for (const r of flagRows.value) vd[r.id] = String(r.value ?? 0);
         varDraft.value = vd;
+      } else if (qr.kind === "minimap") {
+        const raw = qr.rows[0] as Record<string, unknown> | undefined;
+        if (raw) {
+          const evs = Array.isArray(raw.events) ? (raw.events as MinimapEvent[]) : [];
+          minimapData.value = {
+            map_id: Number(raw.map_id ?? 0),
+            map_name: String(raw.map_name ?? ""),
+            width: Number(raw.width ?? 0),
+            height: Number(raw.height ?? 0),
+            grid: String(raw.grid ?? ""),
+            events: evs,
+          };
+          lastMinimapMapId = minimapData.value.map_id;
+          if (selectedEventId.value !== null && !evs.some((e) => e.id === selectedEventId.value)) {
+            selectedEventId.value = evs[0]?.id ?? null;
+          } else if (selectedEventId.value === null && evs.length > 0) {
+            selectedEventId.value = evs[0].id;
+          }
+          if (snap.map_id > 0) {
+            tpMapId.value = String(snap.map_id);
+            tpX.value = String(snap.player_x);
+            tpY.value = String(snap.player_y);
+          }
+          void nextTick(drawMinimap);
+        }
       } else if (qr.kind === "maps") {
         mapTotal.value = qr.total;
         mapRows.value = qr.rows.map((r) => ({
@@ -368,6 +676,7 @@ async function pollLive() {
 function toggleTheme() {
   theme.value = theme.value === "teal" ? "dark" : "teal";
   localStorage.setItem("saku_cheat_theme", theme.value);
+  void nextTick(drawMinimap);
 }
 
 async function togglePin() {
@@ -1307,28 +1616,200 @@ onBeforeUnmount(() => {
         </section>
       </div>
 
-      <!-- ==================== Tab 8: 地图传送 ==================== -->
+      <!-- ==================== Tab 8: 地图（地图Ex 迷你地图 + 全图传送） ==================== -->
       <div v-else-if="activeTab === 'maps'" class="table-page">
         <div class="toolbar">
-          <span class="row-label">目标地图ID:</span>
-          <input v-model="tpMapId" type="number" min="1" class="mt-input w-tiny" />
-          <span class="row-label">X:</span>
-          <input v-model="tpX" type="number" min="0" class="mt-input w-tiny" />
-          <span class="row-label">Y:</span>
-          <input v-model="tpY" type="number" min="0" class="mt-input w-tiny" />
-          <button type="button" class="mt-btn btn-active" @click="teleportCustom">立即传送</button>
+          <button
+            type="button"
+            class="mt-btn"
+            :class="{ 'btn-active': mapSubView === 'minimap' }"
+            @click="
+              mapSubView = 'minimap';
+              requestMinimap();
+            "
+          >
+            迷你地图 (地图Ex)
+          </button>
+          <button
+            type="button"
+            class="mt-btn"
+            :class="{ 'btn-active': mapSubView === 'list' }"
+            @click="
+              mapSubView = 'list';
+              requestMaps();
+            "
+          >
+            全部地图传送
+          </button>
           <span class="row-sep"></span>
-          <input
-            v-model="mapSearch"
-            type="text"
-            class="mt-input flex-1"
-            placeholder="搜索地图名称或 ID..."
-            @input="requestMaps"
-          />
-          <button type="button" class="mt-btn" @click="requestMaps">刷新</button>
+          <template v-if="mapSubView === 'minimap'">
+            <span class="row-label strong">
+              #{{ minimapData?.map_id || snapshot?.map_id || 0 }}
+              {{ minimapData?.map_name || snapshot?.map_name || "—" }}
+              <small v-if="minimapData">({{ minimapData.width }}×{{ minimapData.height }})</small>
+            </span>
+            <button type="button" class="mt-btn mini" @click="requestMinimap">刷新</button>
+            <button type="button" class="mt-btn mini" @click="adjustMinimapZoom(-3)">缩小</button>
+            <button type="button" class="mt-btn mini" @click="adjustMinimapZoom(0)">适应</button>
+            <button type="button" class="mt-btn mini" @click="adjustMinimapZoom(3)">放大</button>
+            <button
+              type="button"
+              class="mt-btn mini"
+              :class="{ 'btn-active': toggles?.noClip }"
+              @click="setToggle('noClip', !(toggles?.noClip ?? false))"
+            >
+              穿墙
+            </button>
+            <button
+              type="button"
+              class="mt-btn mini"
+              @click="teleportTo(snapshot?.map_id || 1, 0, 0)"
+            >
+              传送至 0,0
+            </button>
+          </template>
+          <template v-else>
+            <span class="row-label">目标地图ID:</span>
+            <input v-model="tpMapId" type="number" min="1" class="mt-input w-tiny" />
+            <span class="row-label">X:</span>
+            <input v-model="tpX" type="number" min="0" class="mt-input w-tiny" />
+            <span class="row-label">Y:</span>
+            <input v-model="tpY" type="number" min="0" class="mt-input w-tiny" />
+            <button type="button" class="mt-btn btn-active" @click="teleportCustom">立即传送</button>
+            <input
+              v-model="mapSearch"
+              type="text"
+              class="mt-input flex-1"
+              placeholder="搜索地图名称或 ID..."
+              @input="requestMaps"
+            />
+            <button type="button" class="mt-btn" @click="requestMaps">刷新</button>
+          </template>
         </div>
 
-        <div class="maps-split">
+        <!-- 子视图 1: 地图Ex 交互式瓦片迷你地图 + 事件检查器 -->
+        <div v-if="mapSubView === 'minimap'" class="minimap-layout">
+          <aside class="minimap-sidebar">
+            <div class="minimap-search-row">
+              <input
+                v-model="minimapEventSearch"
+                type="text"
+                class="mt-input flex-1"
+                placeholder="搜索事件名 / ID / 备注..."
+              />
+            </div>
+            <div class="side-scroll">
+              <button
+                v-for="ev in filteredMinimapEvents"
+                :key="ev.id"
+                type="button"
+                class="side-item"
+                :class="{ active: selectedEventId === ev.id }"
+                @click="
+                  selectedEventId = ev.id;
+                  drawMinimap();
+                "
+                @dblclick="teleportTo(minimapData?.map_id || snapshot?.map_id || 1, ev.x, ev.y)"
+              >
+                <span
+                  class="ev-dot"
+                  :class="{
+                    transfer: ev.has_transfer,
+                    inactive: !ev.has_page || ev.erased,
+                  }"
+                ></span>
+                <span class="mono">{{ ev.id }}:</span>
+                <span class="side-name">{{ ev.name }}</span>
+                <span class="ev-coord mono">{{ ev.x }},{{ ev.y }}</span>
+              </button>
+              <div v-if="!filteredMinimapEvents.length" class="empty-cell">
+                {{ ready ? "当前地图暂无匹配事件" : "请先进入游戏存档" }}
+              </div>
+            </div>
+          </aside>
+
+          <section class="minimap-main">
+            <div class="minimap-canvas-wrap">
+              <div class="minimap-legend">
+                <span><i class="lg-dot player"></i>玩家</span>
+                <span><i class="lg-dot transfer"></i>传送/门</span>
+                <span><i class="lg-dot normal"></i>事件</span>
+                <span class="hover-tip">{{ hoverInfo || "点击空地直接瞬移 · 单击事件查看 · 双击事件传送" }}</span>
+              </div>
+              <div class="minimap-scroll">
+                <canvas
+                  v-if="minimapData && minimapData.width > 0"
+                  ref="minimapCanvas"
+                  class="minimap-canvas"
+                  @mousemove="onMinimapMove"
+                  @mouseleave="hoverInfo = ''"
+                  @click="onMinimapClick"
+                  @dblclick="onMinimapDblClick"
+                ></canvas>
+                <div v-else class="empty-cell">
+                  {{ ready ? "点击「刷新」加载当前地图瓦片..." : "请先进入游戏存档以显示实时迷你地图" }}
+                </div>
+              </div>
+            </div>
+
+            <div class="event-inspector">
+              <template v-if="selectedMinimapEvent">
+                <div class="ev-ins-row">
+                  <span class="mono strong">
+                    #{{ selectedMinimapEvent.id }} {{ selectedMinimapEvent.name }}
+                  </span>
+                  <span class="ev-ins-meta">
+                    Pos: ({{ selectedMinimapEvent.x }}, {{ selectedMinimapEvent.y }}) ·
+                    {{ mapEventTriggerLabel(selectedMinimapEvent.trigger) }}
+                  </span>
+                  <button
+                    type="button"
+                    class="mt-btn mini btn-active"
+                    @click="teleportToSelectedEvent"
+                  >
+                    传送至事件
+                  </button>
+                  <button
+                    type="button"
+                    class="mt-btn mini"
+                    @click="triggerSelectedEvent"
+                  >
+                    直接触发
+                  </button>
+                </div>
+                <div class="ev-ins-row">
+                  <span class="row-label">独立开关:</span>
+                  <button
+                    v-for="k in (['A', 'B', 'C', 'D'] as const)"
+                    :key="k"
+                    type="button"
+                    class="mt-btn mini"
+                    :class="{ 'btn-active': selectedMinimapEvent.self_switches[k] }"
+                    @click="toggleEventSelfSwitch(selectedMinimapEvent, k)"
+                  >
+                    {{ k }}: {{ selectedMinimapEvent.self_switches[k] ? "ON" : "OFF" }}
+                  </button>
+                  <button
+                    type="button"
+                    class="mt-btn mini"
+                    @click="toggleAllEventSelfSwitches(selectedMinimapEvent)"
+                  >
+                    切换全部独立开关
+                  </button>
+                  <span v-if="selectedMinimapEvent.note" class="ev-ins-note" :title="selectedMinimapEvent.note">
+                    备注: {{ selectedMinimapEvent.note }}
+                  </span>
+                </div>
+              </template>
+              <div v-else class="muted-note">
+                在左侧列表或迷你地图上点击任意事件，可查看坐标、备注、切换 A/B/C/D 独立开关或一键传送。
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <!-- 子视图 2: 全部地图列表传送 -->
+        <div v-else class="maps-split">
           <div class="data-scroll">
             <table class="mt-table">
               <thead>
@@ -2363,13 +2844,170 @@ onBeforeUnmount(() => {
   gap: 4px;
 }
 
-/* ==================== Maps Split ==================== */
+/* ==================== Maps & Minimap (地图Ex) ==================== */
 .maps-split {
   flex: 1;
   min-height: 0;
   display: grid;
   grid-template-columns: 1.25fr 1fr;
   gap: 8px;
+}
+
+.minimap-layout {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  gap: 8px;
+}
+
+.minimap-sidebar {
+  width: 224px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel-bg);
+  border: 1px solid var(--panel-border);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.minimap-search-row {
+  padding: 5px;
+  border-bottom: 1px solid var(--panel-border);
+  display: flex;
+}
+
+.ev-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #f8fafc;
+  flex-shrink: 0;
+}
+
+.ev-dot.transfer {
+  background: #34d399;
+}
+
+.ev-dot.inactive {
+  background: rgba(148, 163, 184, 0.5);
+}
+
+.ev-coord {
+  font-size: 11px;
+  color: var(--fg-muted);
+  flex-shrink: 0;
+}
+
+.minimap-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.minimap-canvas-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel-bg);
+  border: 1px solid var(--panel-border);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.minimap-legend {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 8px;
+  font-size: 11.5px;
+  background: var(--table-head-bg);
+  border-bottom: 1px solid var(--panel-border);
+  flex-shrink: 0;
+}
+
+.lg-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-right: 4px;
+  vertical-align: middle;
+}
+
+.lg-dot.player {
+  background: #c084fc;
+  border: 1px solid #ffffff;
+}
+
+.lg-dot.transfer {
+  background: #34d399;
+}
+
+.lg-dot.normal {
+  background: #f8fafc;
+}
+
+.hover-tip {
+  margin-left: auto;
+  color: var(--fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.minimap-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 8px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+}
+
+.minimap-canvas {
+  display: block;
+  cursor: crosshair;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 2px;
+  image-rendering: pixelated;
+}
+
+.event-inspector {
+  flex-shrink: 0;
+  padding: 7px 10px;
+  background: var(--panel-bg);
+  border: 1px solid var(--panel-border);
+  border-radius: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ev-ins-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ev-ins-meta {
+  font-size: 11.5px;
+  color: var(--fg-muted);
+  margin-right: auto;
+}
+
+.ev-ins-note {
+  font-size: 11.5px;
+  color: var(--fg-muted);
+  max-width: 220px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* ==================== Locks Page ==================== */
