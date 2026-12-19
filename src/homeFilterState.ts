@@ -10,6 +10,7 @@
 import { reactive, ref } from "vue";
 import catalog from "../shared/catalog/catalog.json";
 import type { GameRow, HomeScope } from "./types";
+import { matchesPinyinInitials } from "./libraryEnhancements";
 
 // ---------------------------------------------------------------------------
 // 词表归一（前端内置静态词表，与 Rust 侧 core_catalog() 是同一份 JSON）
@@ -64,6 +65,9 @@ export type MetaStatusFilter = "all" | "unfetched" | "fetched";
 /** 首页「翻译状态」筛选（`all` = 不筛选） */
 export type TranslationFilter = "all" | "translated" | "untranslated";
 
+/** 首页「封面状态」筛选（`all` = 不筛选） */
+export type CoverStatusFilter = "all" | "real" | "placeholder";
+
 /** 引擎完整名称（筛选选项 / 提示用） */
 export const ENGINE_LABELS: Record<string, string> = {
   mv: "RPG Maker MV",
@@ -116,6 +120,11 @@ export interface AppliedFilter {
   includeEngines: string[];
   /** 翻译状态（单选；`all` 表示不筛选） */
   translationStatus: TranslationFilter;
+  /** 游戏库优化：游玩状态（`+` 组内 OR / `-` 排除；可含 `unplayed` = 从未游玩） */
+  includePlayStatuses: string[];
+  excludePlayStatuses: string[];
+  /** 游戏库优化：封面状态（单选；`all` 表示不筛选） */
+  coverStatus: CoverStatusFilter;
 }
 
 export function emptyFilter(): AppliedFilter {
@@ -132,6 +141,9 @@ export function emptyFilter(): AppliedFilter {
     excludeLanguages: [],
     includeEngines: [],
     translationStatus: "all",
+    includePlayStatuses: [],
+    excludePlayStatuses: [],
+    coverStatus: "all",
   };
 }
 
@@ -152,6 +164,9 @@ export function applyFilter(next: AppliedFilter) {
   appliedFilter.excludeLanguages = [...next.excludeLanguages];
   appliedFilter.includeEngines = [...next.includeEngines];
   appliedFilter.translationStatus = next.translationStatus;
+  appliedFilter.includePlayStatuses = [...next.includePlayStatuses];
+  appliedFilter.excludePlayStatuses = [...next.excludePlayStatuses];
+  appliedFilter.coverStatus = next.coverStatus;
 }
 
 /** 清空首级筛选（不影响搜索词与仓库范围） */
@@ -173,8 +188,117 @@ export function countActiveFilters(f: AppliedFilter = appliedFilter): number {
     f.includeLanguages.length +
     f.excludeLanguages.length +
     f.includeEngines.length +
-    (f.translationStatus !== "all" ? 1 : 0)
+    (f.translationStatus !== "all" ? 1 : 0) +
+    f.includePlayStatuses.length +
+    f.excludePlayStatuses.length +
+    (f.coverStatus !== "all" ? 1 : 0)
   );
+}
+
+// ---------------------------------------------------------------------------
+// 快捷筛选操作（直接变更 appliedFilter 即时生效）
+// ---------------------------------------------------------------------------
+
+function toggleInFilterList(list: string[], other: string[], value: string) {
+  const index = list.indexOf(value);
+  if (index >= 0) {
+    list.splice(index, 1);
+    return;
+  }
+  list.push(value);
+  const otherIndex = other.indexOf(value);
+  if (otherIndex >= 0) other.splice(otherIndex, 1);
+}
+
+/** 切换标签的包含 / 排除（同一标签互斥；已在同组则移除） */
+export function toggleTagIncludeExclude(tagId: string, mode: "include" | "exclude"): void {
+  if (mode === "include") {
+    toggleInFilterList(appliedFilter.includeTags, appliedFilter.excludeTags, tagId);
+  } else {
+    toggleInFilterList(appliedFilter.excludeTags, appliedFilter.includeTags, tagId);
+  }
+}
+
+/** 切换游玩状态的包含 / 排除（同一状态互斥；已在同组则移除） */
+export function togglePlayStatusIncludeExclude(
+  status: string,
+  mode: "include" | "exclude",
+): void {
+  if (mode === "include") {
+    toggleInFilterList(
+      appliedFilter.includePlayStatuses,
+      appliedFilter.excludePlayStatuses,
+      status,
+    );
+  } else {
+    toggleInFilterList(
+      appliedFilter.excludePlayStatuses,
+      appliedFilter.includePlayStatuses,
+      status,
+    );
+  }
+}
+
+export function setCoverStatus(status: CoverStatusFilter): void {
+  appliedFilter.coverStatus = status;
+}
+
+export function setTranslationStatus(status: TranslationFilter): void {
+  appliedFilter.translationStatus = status;
+}
+
+/** 序列化筛选条件（缺省序列化当前已生效条件） */
+export function serializeFilter(f: AppliedFilter = appliedFilter): string {
+  return JSON.stringify(f);
+}
+
+function stringArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string")
+    : [];
+}
+
+function numberArray(value: unknown): number[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is number => typeof item === "number" && Number.isFinite(item))
+    : [];
+}
+
+/** 反序列化筛选条件：缺失 / 非法字段以 `emptyFilter()` 兜底（兼容旧版保存的数据） */
+export function deserializeFilter(json: string): AppliedFilter {
+  const base = emptyFilter();
+  try {
+    const parsed: unknown = JSON.parse(json);
+    if (!parsed || typeof parsed !== "object") return base;
+    const raw = parsed as Record<string, unknown>;
+    const metaStatus =
+      raw.metaStatus === "unfetched" || raw.metaStatus === "fetched" ? raw.metaStatus : "all";
+    const translationStatus =
+      raw.translationStatus === "translated" || raw.translationStatus === "untranslated"
+        ? raw.translationStatus
+        : "all";
+    const coverStatus =
+      raw.coverStatus === "real" || raw.coverStatus === "placeholder" ? raw.coverStatus : "all";
+    return {
+      includeWorkTypes: stringArray(raw.includeWorkTypes),
+      excludeWorkTypes: stringArray(raw.excludeWorkTypes),
+      includeYears: numberArray(raw.includeYears),
+      excludeYears: numberArray(raw.excludeYears),
+      ages: stringArray(raw.ages),
+      includeTags: stringArray(raw.includeTags),
+      excludeTags: stringArray(raw.excludeTags),
+      metaStatus,
+      includeLanguages: stringArray(raw.includeLanguages),
+      excludeLanguages: stringArray(raw.excludeLanguages),
+      includeEngines: stringArray(raw.includeEngines),
+      translationStatus,
+      includePlayStatuses: stringArray(raw.includePlayStatuses),
+      excludePlayStatuses: stringArray(raw.excludePlayStatuses),
+      coverStatus,
+    };
+  } catch {
+    return base;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -245,6 +369,12 @@ export function clearSearch() {
   activeQuery.value = "";
 }
 
+/** 即打即出：同步更新草稿与生效搜索词，不写搜索历史 */
+export function setLiveSearch(raw: string): void {
+  searchDraft.value = raw;
+  activeQuery.value = raw.trim();
+}
+
 // ---------------------------------------------------------------------------
 // v0.6.0：详情页点击元数据 → 直达主页（完全覆盖旧条件、不写搜索历史、不改排序）
 // ---------------------------------------------------------------------------
@@ -309,15 +439,22 @@ export function matchesScope(game: GameRow, scope: HomeScope): boolean {
 /**
  * 搜索匹配：每个关键词做不区分大小写的包含匹配，命中以下**任意字段**即算该词命中。
  *
- * 主字段：作品编号 / 标题 / 标签 / 品牌名 / 品牌 ID / 所属系列名 / 原画 / 脚本 / 声优 / 音乐；
+ * 主字段：作品编号 / 标题 / 标签 / 品牌名 / 品牌 ID / 所属系列名 / 原画 / 脚本 / 声优 / 音乐 / 短评；
  * 兜底字段：档案显示名 / 编号（未刮削元数据的档案也能搜到）。
+ *
+ * 游戏库优化：2~12 位纯英文字母关键词在常规包含匹配未命中时，
+ * 用拼音首字母（`matchesPinyinInitials`）兜底检查显示名 / 元数据标题 / 标签 / 短评。
  */
 export function matchesSearch(game: GameRow, keywords: string[]): boolean {
   if (keywords.length === 0) return true;
   const creators = game.meta_creators;
   const fields: string[] = [];
+  const pinyinFields: string[] = [];
   const push = (value: string | null | undefined) => {
     if (value && value.trim()) fields.push(value.toLowerCase());
+  };
+  const pushPinyin = (value: string | null | undefined) => {
+    if (value && value.trim()) pinyinFields.push(value);
   };
   push(game.meta_workno);
   push(game.meta_title);
@@ -332,7 +469,21 @@ export function matchesSearch(game: GameRow, keywords: string[]): boolean {
   push(creators?.music_by.join(" "));
   push(game.display_name);
   push(game.game_code);
-  return keywords.every((kw) => fields.some((field) => field.includes(kw)));
+  push(game.short_memo);
+
+  pushPinyin(game.display_name);
+  pushPinyin(game.meta_title);
+  pushPinyin(game.meta_tags?.join(" "));
+  pushPinyin(game.short_memo);
+
+  const PURE_ASCII_LETTERS = /^[a-z]{2,12}$/;
+  return keywords.every((kw) => {
+    if (fields.some((field) => field.includes(kw))) return true;
+    if (PURE_ASCII_LETTERS.test(kw)) {
+      return pinyinFields.some((field) => matchesPinyinInitials(field, kw));
+    }
+    return false;
+  });
 }
 
 /**
@@ -378,6 +529,22 @@ export function matchesPrimaryFilter(game: GameRow, f: AppliedFilter = appliedFi
   // 翻译状态（单选）
   if (f.translationStatus === "translated" && !game.has_translation) return false;
   if (f.translationStatus === "untranslated" && game.has_translation) return false;
+  // 游戏库优化：游玩状态（组内 OR；`unplayed` = 从未游玩）
+  if (f.includePlayStatuses.length > 0 || f.excludePlayStatuses.length > 0) {
+    const isUnplayed =
+      (game.total_play_secs ?? 0) === 0 && !game.last_played_at && !game.play_status;
+    const matchStatus = (token: string) =>
+      token === "unplayed" ? isUnplayed : game.play_status === token;
+    if (f.includePlayStatuses.length > 0 && !f.includePlayStatuses.some(matchStatus)) {
+      return false;
+    }
+    if (f.excludePlayStatuses.length > 0 && f.excludePlayStatuses.some(matchStatus)) {
+      return false;
+    }
+  }
+  // 游戏库优化：封面状态（单选；placeholder = 没有真实封面）
+  if (f.coverStatus === "real" && !game.has_real_cover) return false;
+  if (f.coverStatus === "placeholder" && game.has_real_cover) return false;
   return true;
 }
 

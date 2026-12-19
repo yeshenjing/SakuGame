@@ -2,7 +2,8 @@
 import { ref, computed, onMounted, onUpdated, onUnmounted, watch } from "vue";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { ENGINE_SHORT_LABELS } from "../homeFilterState";
-import type { GameRow } from "../types";
+import { PLAY_STATUS_OPTIONS, classifyTagDimension } from "../libraryEnhancements";
+import type { GameRow, ViewDensity } from "../types";
 
 const props = defineProps<{
   game: GameRow;
@@ -10,6 +11,8 @@ const props = defineProps<{
   selectable?: boolean;
   /** v0.5.0：当前是否已选中 */
   selected?: boolean;
+  /** 游戏库优化：卡片密度（gallery / normal / compact） */
+  density?: ViewDensity;
 }>();
 const emit = defineEmits<{
   open: [id: number];
@@ -18,6 +21,8 @@ const emit = defineEmits<{
   downloadMeta: [id: number];
   /** 卡片快捷编辑档案（原地打开编辑弹窗，不跳转详情页） */
   edit: [id: number];
+  /** 游戏库优化：右键菜单 */
+  contextMenu: [payload: { game: GameRow; x: number; y: number }];
 }>();
 
 const tagsBoxEl = ref<HTMLElement | null>(null);
@@ -26,13 +31,33 @@ const imgFailed = ref(false);
 const missing = computed(() => props.game.status === "missing");
 const badge = computed(() => (props.game.game_code ? props.game.game_code : null));
 const tags = computed(() => props.game.meta_tags ?? []);
-const ratingText = computed(() => {
-  const r = props.game.meta_rating;
-  return r === null || r === undefined ? "0 分" : r.toFixed(2);
-});
-const hasRating = computed(
+const densityClass = computed(() => `density-${props.density ?? "normal"}`);
+
+/** 个人评分优先，其次元数据评分；两者都缺失时隐藏评分 */
+const hasUserRating = computed(
+  () => props.game.user_rating !== null && props.game.user_rating !== undefined,
+);
+const hasMetaRating = computed(
   () => props.game.meta_rating !== null && props.game.meta_rating !== undefined,
 );
+const hasRating = computed(() => hasUserRating.value || hasMetaRating.value);
+const ratingText = computed(() => {
+  if (hasUserRating.value) return (props.game.user_rating as number).toFixed(1);
+  if (hasMetaRating.value) return (props.game.meta_rating as number).toFixed(2);
+  return "";
+});
+const ratingTitle = computed(() => (hasUserRating.value ? "个人评分" : "元数据评分"));
+
+const shortMemo = computed(() => {
+  const memo = props.game.short_memo;
+  return memo && memo.trim() ? memo : null;
+});
+
+const playStatusInfo = computed(() => {
+  const status = props.game.play_status;
+  if (!status) return null;
+  return PLAY_STATUS_OPTIONS.find((option) => option.value === status) ?? null;
+});
 
 const coverSrc = computed(() => {
   const path = props.game.meta_cover_path || props.game.cover_path;
@@ -43,10 +68,57 @@ const coverSrc = computed(() => {
     : base;
 });
 
+/** 封面预览序列：[主封面, ...元数据样本图] */
+const previewImages = computed(() => {
+  const list: string[] = [];
+  if (coverSrc.value) list.push(coverSrc.value);
+  for (const path of props.game.meta_samples ?? []) {
+    if (path && path.trim()) list.push(convertFileSrc(path));
+  }
+  return list;
+});
+const previewIndex = ref(0);
+const hasPreview = computed(() => previewImages.value.length > 1);
+const displayedCover = computed(
+  () => previewImages.value[previewIndex.value] ?? previewImages.value[0] ?? null,
+);
+
+/** 鼠标相对横向比例切换展示图 */
+function onCoverMouseMove(event: MouseEvent) {
+  const count = previewImages.value.length;
+  if (count <= 1) {
+    previewIndex.value = 0;
+    return;
+  }
+  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+  if (rect.width <= 0) return;
+  const ratio = Math.min(0.999999, Math.max(0, (event.clientX - rect.left) / rect.width));
+  previewIndex.value = Math.floor(ratio * count);
+}
+
+function onCoverMouseLeave() {
+  previewIndex.value = 0;
+}
+
+function onCoverImageError() {
+  if (previewIndex.value === 0) {
+    imgFailed.value = true;
+  } else {
+    previewIndex.value = 0;
+  }
+}
+
 watch(
-  () => [props.game.cover_path, props.game.meta_cover_path, props.game.updated_at],
+  () => [
+    props.game.id,
+    props.game.cover_path,
+    props.game.meta_cover_path,
+    props.game.updated_at,
+    props.game.meta_samples,
+  ],
   () => {
     imgFailed.value = false;
+    previewIndex.value = 0;
   },
 );
 
@@ -102,19 +174,37 @@ function open() {
 <template>
   <article
     class="card"
-    :class="{ missing, selected: selectable && selected, selectable }"
+    :class="[densityClass, { missing, selected: selectable && selected, selectable }]"
     :title="missing ? '缺失：仓库中已找不到该游戏' : game.display_name"
     @click="open"
+    @contextmenu.prevent="emit('contextMenu', { game, x: $event.clientX, y: $event.clientY })"
   >
-    <div class="cover">
-      <img v-if="coverSrc" :src="coverSrc" alt="" @error="imgFailed = true" />
+    <div class="cover" @mousemove="onCoverMouseMove" @mouseleave="onCoverMouseLeave">
+      <img v-if="displayedCover" :src="displayedCover" alt="" @error="onCoverImageError" />
       <div v-else class="placeholder">{{ game.display_name }}</div>
+      <!-- 封面悬停预览：分段进度条（当前帧高亮） -->
+      <div v-if="hasPreview" class="card-preview-bars">
+        <span
+          v-for="(_, i) in previewImages"
+          :key="i"
+          class="card-preview-bar"
+          :class="{ active: i === previewIndex }"
+        />
+      </div>
       <span v-if="selectable" class="card-select-box" :class="{ on: selected }">
         <svg v-if="selected" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3">
           <path d="m5 12 5 5 9-10" />
         </svg>
       </span>
       <span v-if="game.version_count > 1" class="version-badge">{{ game.version_count }} 版本</span>
+      <span
+        v-if="playStatusInfo"
+        class="card-play-status-badge"
+        :class="playStatusInfo.colorClass"
+        :title="`游玩状态：${playStatusInfo.label}`"
+      >
+        {{ playStatusInfo.label }}
+      </span>
       <span v-if="missing" class="missing-badge">路径缺失</span>
       <!-- 封面左下角标签：已译角标 + 引擎短标（避开左上多选框、右上版本徽章与右下快捷操作） -->
       <div
@@ -163,17 +253,30 @@ function open() {
 
     <div class="card-body">
       <div class="card-title-box">
-        <span class="card-code-pill" :class="{ 'is-empty': !badge }">{{ badge || "暂无" }}</span>
+        <span v-if="badge" class="card-code-pill">{{ badge }}</span>
         <span>{{ game.display_name }}</span>
       </div>
 
       <div ref="tagsBoxEl" class="card-tags-box">
-        <span v-if="tags.length === 0" class="card-tag-pill is-empty">暂无</span>
-        <span v-for="(t, i) in tags" v-else :key="i" class="card-tag-pill">{{ t }}</span>
+        <span
+          v-for="(t, i) in tags"
+          :key="i"
+          class="card-tag-pill"
+          :class="`dim-${classifyTagDimension(t)}`"
+        >
+          {{ t }}
+        </span>
       </div>
 
+      <div v-if="shortMemo" class="card-memo-line" :title="shortMemo">{{ shortMemo }}</div>
+
       <div class="card-rating-row">
-        <span class="card-rating-score" :class="{ zero: !hasRating }">
+        <span
+          v-if="hasRating"
+          class="card-rating-score"
+          :class="{ personal: hasUserRating }"
+          :title="ratingTitle"
+        >
           <span>★</span>
           <span>{{ ratingText }}</span>
         </span>

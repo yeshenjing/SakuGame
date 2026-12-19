@@ -15,20 +15,22 @@ use crate::cache;
 use crate::cheat;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
+use crate::local_art;
 use crate::locator;
 use crate::metadata;
 use crate::plugins;
 use crate::models::{
     AlterRef, AlterSummary, AppPathsInfo, AppUpdateInfo, ArchivePlacement, ArchivePreflightResult,
-    ArchiveVersionBrief, ArchiveVersionPlacement, BlocklistRow, CacheConfig, CacheUsage,
-    CollectionRow, DeleteCachePreview, DrawRecommendRequest, DrawRecommendResult,
-    EvictionFeedbackPayload, EvictionPlanResult, ExecutableRow, ExeCandidate, GameDetail,
-    GameMetadata, GameMetadataPatch, GameRow, GameVersionRow, LocatorKind, MetaImageKind,
-    MetadataConflictChoice, MetadataCreators, MetadataDetailSection, MetadataFetchOutcome,
+    ArchiveVersionBrief, ArchiveVersionPlacement, BatchLocalArtSummary, BlocklistRow, CacheConfig,
+    CacheUsage, CollectionRow, DeleteCachePreview, DrawRecommendRequest, DrawRecommendResult,
+    EvictionFeedbackPayload, EvictionPlanResult, ExecutableRow, ExeCandidate, ExtractArtResult,
+    GameDetail, GameMetadata, GameMetadataPatch, GameRow, GameUserPref, GameVersionRow,
+    LocalArtCandidate, LocalArtProgressEvent, LocatorKind, MetaImageKind, MetadataConflictChoice,
+    MetadataCreators, MetadataDetailSection, MetadataFetchOutcome, MetadataImageAsset,
     MetadataSearchItem, MissingGameRow, NetworkConfig, NewRepository, RecommendFilter,
     RecommendPoolCount, RepositoryDeletePreview, RepositoryLocator, RepositoryRow, ScanPhase,
-    ScanProgress, ScanScope, ScanSummary, SearchHint, TransferPreflight, TransferTaskView,
-    TagItem, UnblockOutcome, VersionState, VideoAvailability, WritebackCandidates,
+    ScanProgress, ScanScope, ScanSummary, SearchHint, SmartView, TagItem, TransferPreflight,
+    TransferTaskView, UnblockOutcome, VersionState, VideoAvailability, WritebackCandidates,
 };
 use crate::play_monitor;
 use crate::play_monitor::PlayMonitor;
@@ -290,7 +292,8 @@ pub fn delete_repository(state: State<'_, AppState>, repository_id: i64) -> AppR
 /// 索引对照见 `map_game_row`：`0..=12` 档案自身 → `13` tags_json / `14` rating / `15` cover_local →
 /// `16` has_cached_version → `17..=24` 元数据搜索字段 → `25` archive_time_secs →
 /// `26` series_name（v0.6.0，所属系列名搜索字段）→ `27` meta_fetched（v0.6.0 v3，元数据获取状态）→
-/// `28` repo_storage_type（v0.7.0，所属仓库类型 hdd / ssd）。
+/// `28` repo_storage_type（v0.7.0，所属仓库类型 hdd / ssd）→
+/// `29` samples_json → `30` last_played_at → `31` total_play_secs（游戏库优化）。
 const GAME_ROW_SQL: &str = "SELECT g.id, g.repository_id, g.relative_path, g.layout, g.display_name,
         g.game_code, g.cover_path, g.size_bytes, g.status, g.selected_version_id, g.updated_at,
         (SELECT COUNT(*) FROM game_versions v WHERE v.game_id = g.id AND v.status = 'ok'),
@@ -315,7 +318,12 @@ const GAME_ROW_SQL: &str = "SELECT g.id, g.repository_id, g.relative_path, g.lay
          WHERE v.game_id = g.id AND v.status = 'ok'),
         gm.series_name,
         CASE WHEN gm.game_id IS NOT NULL AND gm.source <> 'manual' THEN 1 ELSE 0 END AS meta_fetched,
-        r.storage_type
+        r.storage_type,
+        gm.samples_json,
+        (SELECT MAX(v.last_played_at) FROM game_versions v
+         WHERE v.game_id = g.id AND v.status = 'ok'),
+        (SELECT COALESCE(SUM(v.play_duration_secs), 0) FROM game_versions v
+         WHERE v.game_id = g.id AND v.status = 'ok')
    FROM games g
    LEFT JOIN game_metadata gm ON gm.game_id = g.id
    JOIN repositories r ON r.id = g.repository_id";
@@ -337,11 +345,14 @@ pub fn list_games(
             .filter_map(|r| r.ok())
             .collect();
         drop(stmt);
+        // 游戏库优化：个人游玩状态 / 评分 / 短评一次性从 settings 读出并回填
+        let user_prefs = load_library_user_prefs(conn);
         // v0.6.0 v3：有效版本语言汇总一次性查出（避免逐行 N+1）
         let languages = load_all_game_languages(conn)?;
         let mut repo_roots: std::collections::HashMap<i64, PathBuf> =
             std::collections::HashMap::new();
         for row in rows.iter_mut() {
+            apply_library_user_pref(row, &user_prefs);
             row.version_languages = languages.get(&row.id).cloned().unwrap_or_default();
             let repo_root = repo_roots
                 .entry(row.repository_id)
@@ -375,6 +386,7 @@ pub fn get_game(state: State<'_, AppState>, game_id: i64) -> AppResult<GameDetai
             .ok_or(AppError::GameNotFound(game_id))?;
         // v0.6.0 v3：单游戏有效版本语言汇总（详情页展示用）
         row.version_languages = load_game_languages(conn, game_id)?;
+        apply_library_user_pref(&mut row, &load_library_user_prefs(conn));
 
         let versions = load_versions(conn, game_id)?;
         let abs = absolute_path(conn, &row)?;
@@ -1929,6 +1941,25 @@ fn map_game_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<GameRow> {
     let meta_creators: Option<MetadataCreators> = creators_json
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok());
+    let meta_cover_path: Option<String> = r.get(15)?;
+    let has_real_cover = meta_cover_path
+        .as_deref()
+        .map(|p| !p.trim().is_empty())
+        .unwrap_or(false);
+    // 索引 29：样本图 JSON（只取前 6 条非空 local_path 供卡片 / 详情使用）
+    let samples_json: Option<String> = r.get(29)?;
+    let meta_samples: Vec<String> = samples_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Vec<MetadataImageAsset>>(s).ok())
+        .map(|items| {
+            items
+                .into_iter()
+                .filter_map(|a| a.local_path)
+                .filter(|p| !p.trim().is_empty())
+                .take(6)
+                .collect()
+        })
+        .unwrap_or_default();
     Ok(GameRow {
         id: r.get(0)?,
         repository_id: r.get(1)?,
@@ -1945,7 +1976,7 @@ fn map_game_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<GameRow> {
         selected_version_label: r.get(12)?,
         meta_tags,
         meta_rating: r.get(14)?,
-        meta_cover_path: r.get(15)?,
+        meta_cover_path,
         has_cached_version: r.get::<_, i64>(16)? != 0,
         meta_workno: r.get(17)?,
         meta_title: r.get(18)?,
@@ -1969,6 +2000,16 @@ fn map_game_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<GameRow> {
         repo_storage_type: r.get(28)?,
         game_engine: String::new(),
         has_translation: false,
+        has_real_cover,
+        meta_samples,
+        // 索引 30：游戏级最近游玩时间（status='ok' 版本 MAX(last_played_at)）
+        last_played_at: r.get(30)?,
+        // 索引 31：游戏级累计游玩时长（秒，status='ok' 版本之和）
+        total_play_secs: r.get(31)?,
+        // 个人偏好由 list_games / get_game 从 settings 回填
+        play_status: None,
+        user_rating: None,
+        short_memo: None,
     })
 }
 
@@ -4100,6 +4141,710 @@ pub fn import_user_note_image(
 ) -> AppResult<String> {
     let (repository_id, game_uuid) = game_meta_identity(&state, game_id)?;
     metadata::import_user_note_image(repository_id, &game_uuid, Path::new(&source_path))
+}
+
+// ---------------------------------------------------------------------------
+// 游戏库优化：本地素材自动提取 / 个人偏好 / 智能视图
+// ---------------------------------------------------------------------------
+
+const LIBRARY_USER_PREFS_KEY: &str = "library_user_prefs";
+const LIBRARY_SMART_VIEWS_KEY: &str = "library_smart_views";
+
+/// 从已持有的连接读取 `settings["library_user_prefs"]`（解析失败兜底为空表）。
+fn load_library_user_prefs(conn: &Connection) -> HashMap<String, GameUserPref> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key=?1",
+            params![LIBRARY_USER_PREFS_KEY],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    raw.as_deref()
+        .and_then(|s| serde_json::from_str::<HashMap<String, GameUserPref>>(s).ok())
+        .unwrap_or_default()
+}
+
+/// 把个人游玩偏好回填进 `GameRow`。
+fn apply_library_user_pref(row: &mut GameRow, prefs: &HashMap<String, GameUserPref>) {
+    if let Some(pref) = prefs.get(&row.id.to_string()) {
+        row.play_status = pref.play_status.clone();
+        row.user_rating = pref.user_rating;
+        row.short_memo = pref.short_memo.clone();
+    }
+}
+
+/// 读取文件内容哈希（封顶 32MB），用于与已存封面 / 样本去重。
+fn file_content_hash(path: &Path) -> Option<blake3::Hash> {
+    let meta = std::fs::metadata(scanner::extend_path(path)).ok()?;
+    if !meta.is_file() || meta.len() > 32 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = std::fs::read(scanner::extend_path(path)).ok()?;
+    Some(blake3::hash(&bytes))
+}
+
+/// 候选图的最终内容哈希（加密图取解密后的 PNG 字节）。
+fn candidate_content_hash(c: &local_art::ScannedCandidate) -> Option<blake3::Hash> {
+    let raw = std::fs::read(scanner::extend_path(&c.path)).ok()?;
+    if c.encrypted {
+        local_art::decrypt_rpgmaker_image(&raw, c.key_hex.as_deref()).map(|png| blake3::hash(&png))
+    } else {
+        Some(blake3::hash(&raw))
+    }
+}
+
+fn same_fs_path(a: &Path, b: &Path) -> bool {
+    fn norm(p: &Path) -> String {
+        p.to_string_lossy()
+            .replace('\\', "/")
+            .trim_start_matches("//?/")
+            .to_ascii_lowercase()
+    }
+    norm(a) == norm(b)
+}
+
+/// 解析游戏所在仓库根 + 相对路径，返回游戏目录（仓库不可达时为 None）。
+fn game_art_root(db: &Db, game_id: i64) -> AppResult<Option<PathBuf>> {
+    db.with(|conn| {
+        let (repository_id, relative_path): (i64, String) = conn
+            .query_row(
+                "SELECT repository_id, relative_path FROM games WHERE id=?1",
+                params![game_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or(AppError::GameNotFound(game_id))?;
+        Ok(load_locators(conn, repository_id)
+            .ok()
+            .and_then(|locs| locator::resolve(&locs))
+            .map(|(_, p)| join_rel(Path::new(&p), &relative_path)))
+    })
+}
+
+struct LocalArtBaseInfo {
+    repository_id: i64,
+    game_uuid: String,
+    display_name: String,
+    game_code: Option<String>,
+    existing_meta: Option<GameMetadata>,
+    root: Option<PathBuf>,
+}
+
+struct ExtractLocalArtOutcome {
+    result: ExtractArtResult,
+    had_existing_cover: bool,
+    no_art_found: bool,
+}
+
+/// 单游戏本地素材提取核心逻辑（不依赖 `State`，供命令与批量任务复用）。
+fn extract_game_local_art_core(
+    db: &Db,
+    game_id: i64,
+    overwrite_cover: bool,
+    max_samples: usize,
+    fill_code: bool,
+) -> AppResult<ExtractLocalArtOutcome> {
+    let base = db.with(|conn| -> AppResult<LocalArtBaseInfo> {
+        let (repository_id, uuid_opt, relative_path, display_name, game_code): (
+            i64,
+            Option<String>,
+            String,
+            String,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT repository_id, game_uuid, relative_path, display_name, game_code
+                 FROM games WHERE id=?1",
+                params![game_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or(AppError::GameNotFound(game_id))?;
+        let game_uuid = match uuid_opt.filter(|u| !u.trim().is_empty()) {
+            Some(u) => u,
+            None => {
+                let created = uuid::Uuid::new_v4().to_string();
+                conn.execute(
+                    "UPDATE games SET game_uuid=?1 WHERE id=?2",
+                    params![created, game_id],
+                )?;
+                created
+            }
+        };
+        let existing_meta = metadata::load_game_metadata(conn, game_id)?;
+        let root = load_locators(conn, repository_id)
+            .ok()
+            .and_then(|locs| locator::resolve(&locs))
+            .map(|(_, p)| join_rel(Path::new(&p), &relative_path));
+        Ok(LocalArtBaseInfo {
+            repository_id,
+            game_uuid,
+            display_name,
+            game_code,
+            existing_meta,
+            root,
+        })
+    })?;
+
+    let Some(root) = base.root else {
+        return Err(AppError::RepositoryUnreachable);
+    };
+    let scan = local_art::scan_game_art_files(&root);
+    let no_art_found = scan.is_empty();
+
+    let existing_cover = base
+        .existing_meta
+        .as_ref()
+        .and_then(|m| m.cover_local.clone())
+        .filter(|p| !p.trim().is_empty());
+    let had_existing_cover = existing_cover.is_some();
+
+    let code_filled = if fill_code
+        && base
+            .game_code
+            .as_deref()
+            .map(|c| c.trim().is_empty())
+            .unwrap_or(true)
+    {
+        local_art::extract_code_from_name(&base.display_name)
+    } else {
+        None
+    };
+
+    // 封面：覆盖开关打开或尚无真实封面时，取第一张可导入候选
+    let mut cover_path = existing_cover.clone();
+    let mut cover_updated = false;
+    if overwrite_cover || !had_existing_cover {
+        for cand in scan.iter() {
+            match local_art::import_art_candidate_file(
+                base.repository_id,
+                &base.game_uuid,
+                &cand.path,
+                MetaImageKind::Cover,
+                cand.key_hex.as_deref(),
+            ) {
+                Ok(saved) => {
+                    cover_path = Some(saved);
+                    cover_updated = true;
+                    break;
+                }
+                Err(_) => continue,
+            }
+        }
+    }
+
+    // 样本图：按内容哈希跳过封面同源图与已存在样本，补足到 max_samples
+    let mut skip_hashes: HashSet<blake3::Hash> = HashSet::new();
+    if let Some(cp) = cover_path.as_deref() {
+        if let Some(h) = file_content_hash(Path::new(cp)) {
+            skip_hashes.insert(h);
+        }
+    }
+    let mut samples: Vec<MetadataImageAsset> = base
+        .existing_meta
+        .as_ref()
+        .map(|m| m.samples.clone())
+        .unwrap_or_default();
+    for asset in samples.iter() {
+        if let Some(local) = asset.local_path.as_deref() {
+            if let Some(h) = file_content_hash(Path::new(local)) {
+                skip_hashes.insert(h);
+            }
+        }
+    }
+
+    let mut samples_added = 0usize;
+    for cand in scan.iter() {
+        if samples.len() >= max_samples {
+            break;
+        }
+        let Some(h) = candidate_content_hash(cand) else {
+            continue;
+        };
+        if skip_hashes.contains(&h) {
+            continue;
+        }
+        match local_art::import_art_candidate_file(
+            base.repository_id,
+            &base.game_uuid,
+            &cand.path,
+            MetaImageKind::Sample,
+            cand.key_hex.as_deref(),
+        ) {
+            Ok(saved) => {
+                samples.push(MetadataImageAsset {
+                    url: String::new(),
+                    local_path: Some(saved),
+                });
+                skip_hashes.insert(h);
+                samples_added += 1;
+            }
+            Err(_) => continue,
+        }
+    }
+    let total_samples = samples.len();
+
+    db.with_mut(|conn| -> AppResult<()> {
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO game_metadata(game_id, source, updated_at)
+             VALUES(?1, 'manual', ?2)",
+            params![game_id, Db::now()],
+        )?;
+        let mut meta = metadata::load_game_metadata(&tx, game_id)?
+            .ok_or_else(|| AppError::Internal("创建游戏元数据行失败".into()))?;
+        if cover_updated {
+            meta.cover_local = cover_path.clone();
+        }
+        meta.samples = samples.clone();
+        meta.updated_at = Db::now();
+        metadata::save_game_metadata(&tx, &meta)?;
+        if let Some(code) = code_filled.as_deref() {
+            tx.execute(
+                "UPDATE games SET game_code=?1, updated_at=?2 WHERE id=?3",
+                params![code, Db::now(), game_id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE games SET updated_at=?1 WHERE id=?2",
+                params![Db::now(), game_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    })?;
+
+    Ok(ExtractLocalArtOutcome {
+        result: ExtractArtResult {
+            game_id,
+            cover_path,
+            cover_updated,
+            samples_added,
+            total_samples,
+            code_filled,
+        },
+        had_existing_cover,
+        no_art_found,
+    })
+}
+
+#[tauri::command]
+pub fn extract_game_local_art(
+    state: State<'_, AppState>,
+    game_id: i64,
+    overwrite_cover: bool,
+    max_samples: usize,
+) -> AppResult<ExtractArtResult> {
+    let outcome =
+        extract_game_local_art_core(&state.db, game_id, overwrite_cover, max_samples, true)?;
+    Ok(outcome.result)
+}
+
+#[tauri::command]
+pub fn list_game_local_art_candidates(
+    state: State<'_, AppState>,
+    game_id: i64,
+) -> AppResult<Vec<LocalArtCandidate>> {
+    let (repository_id, game_uuid) = game_meta_identity(&state, game_id)?;
+    let Some(root) = game_art_root(&state.db, game_id)? else {
+        return Ok(Vec::new());
+    };
+    let scan = local_art::scan_game_art_files(&root);
+    let mut out = Vec::new();
+    for (idx, cand) in scan.iter().take(16).enumerate() {
+        let Ok(preview_path) = local_art::ensure_preview_path(repository_id, &game_uuid, cand)
+        else {
+            continue;
+        };
+        let path_str = cand.path.to_string_lossy().to_string();
+        let id_hex = blake3::hash(path_str.as_bytes()).to_hex().to_string();
+        out.push(LocalArtCandidate {
+            id: format!("{}_{}", &id_hex[..16], idx),
+            source_path: path_str,
+            label: cand.label.clone(),
+            kind: cand.kind.clone(),
+            encrypted: cand.encrypted,
+            preview_path,
+            size_bytes: cand.size_bytes,
+        });
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn apply_local_art_candidate(
+    state: State<'_, AppState>,
+    game_id: i64,
+    source_path: String,
+    kind: String,
+) -> AppResult<String> {
+    let image_kind = match kind.trim().to_ascii_lowercase().as_str() {
+        "cover" => MetaImageKind::Cover,
+        "sample" => MetaImageKind::Sample,
+        _ => return Err(AppError::InvalidInput("kind 仅支持 cover 或 sample".into())),
+    };
+    let source = Path::new(&source_path);
+    if !scanner::extend_path(source).is_file() {
+        return Err(AppError::InvalidInput(format!("图片不存在：{source_path}")));
+    }
+    let (repository_id, game_uuid) = game_meta_identity(&state, game_id)?;
+    let ext = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let key_hex = if matches!(ext.as_str(), "rpgmvp" | "png_") {
+        let mut key: Option<String> = None;
+        if let Some(root) = game_art_root(&state.db, game_id)? {
+            if let Some(cand) = local_art::scan_game_art_files(&root)
+                .into_iter()
+                .find(|c| same_fs_path(&c.path, source))
+            {
+                key = cand.key_hex;
+            }
+            if key.is_none() {
+                key = local_art::read_rpgmaker_system_info(&root).1;
+            }
+        }
+        if key.is_none() {
+            let mut dir = source.parent();
+            for _ in 0..4 {
+                let Some(d) = dir else { break };
+                let (_, k) = local_art::read_rpgmaker_system_info(d);
+                if k.is_some() {
+                    key = k;
+                    break;
+                }
+                dir = d.parent();
+            }
+        }
+        key
+    } else {
+        None
+    };
+    let saved = local_art::import_art_candidate_file(
+        repository_id,
+        &game_uuid,
+        source,
+        image_kind,
+        key_hex.as_deref(),
+    )?;
+    state.db.with_mut(|conn| -> AppResult<()> {
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO game_metadata(game_id, source, updated_at)
+             VALUES(?1, 'manual', ?2)",
+            params![game_id, Db::now()],
+        )?;
+        let mut meta = metadata::load_game_metadata(&tx, game_id)?
+            .ok_or_else(|| AppError::Internal("创建游戏元数据行失败".into()))?;
+        match image_kind {
+            MetaImageKind::Cover => {
+                meta.cover_local = Some(saved.clone());
+            }
+            MetaImageKind::Sample => {
+                meta.samples.push(MetadataImageAsset {
+                    url: String::new(),
+                    local_path: Some(saved.clone()),
+                });
+            }
+            MetaImageKind::Detail => {}
+        }
+        meta.updated_at = Db::now();
+        metadata::save_game_metadata(&tx, &meta)?;
+        tx.execute(
+            "UPDATE games SET updated_at=?1 WHERE id=?2",
+            params![Db::now(), game_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })?;
+    Ok(saved)
+}
+
+#[tauri::command]
+pub async fn batch_extract_local_art(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    overwrite_existing_real_cover: bool,
+    fill_codes: bool,
+    max_samples: usize,
+) -> AppResult<BatchLocalArtSummary> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || -> AppResult<BatchLocalArtSummary> {
+        let games: Vec<(i64, String)> =
+            db.with(|conn| -> AppResult<Vec<(i64, String)>> {
+                let mut stmt = conn
+                    .prepare("SELECT id, display_name FROM games WHERE status='ok' ORDER BY id")?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .filter_map(|r| r.ok())
+                    .collect();
+                Ok(rows)
+            })?;
+        let total = games.len();
+        let mut summary = BatchLocalArtSummary {
+            total,
+            ..Default::default()
+        };
+        for (idx, (game_id, name)) in games.iter().enumerate() {
+            match extract_game_local_art_core(
+                &db,
+                *game_id,
+                overwrite_existing_real_cover,
+                max_samples,
+                fill_codes,
+            ) {
+                Ok(outcome) => {
+                    if outcome.had_existing_cover && !overwrite_existing_real_cover {
+                        summary.skipped_existing += 1;
+                    }
+                    if outcome.no_art_found {
+                        summary.no_art_found += 1;
+                    }
+                    if outcome.result.cover_updated {
+                        summary.updated_covers += 1;
+                    }
+                    summary.updated_samples += outcome.result.samples_added;
+                    if outcome.result.code_filled.is_some() {
+                        summary.updated_codes += 1;
+                    }
+                    if outcome.result.cover_updated
+                        || outcome.result.samples_added > 0
+                        || outcome.result.code_filled.is_some()
+                    {
+                        summary.updated_game_ids.push(*game_id);
+                    }
+                }
+                Err(_) => {
+                    summary.no_art_found += 1;
+                }
+            }
+            let ev = LocalArtProgressEvent {
+                done: idx + 1,
+                total,
+                updated_covers: summary.updated_covers,
+                updated_samples: summary.updated_samples,
+                updated_codes: summary.updated_codes,
+                current_name: name.clone(),
+            };
+            let _ = app.emit("local-art://progress", &ev);
+        }
+        Ok(summary)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("本地素材批量提取失败：{e}")))?
+}
+
+#[tauri::command]
+pub fn set_game_user_pref(
+    state: State<'_, AppState>,
+    game_id: i64,
+    play_status: Option<String>,
+    user_rating: Option<f64>,
+    short_memo: Option<String>,
+) -> AppResult<GameUserPref> {
+    let play_status = match play_status {
+        Some(raw) => {
+            let text = raw.trim().to_string();
+            if text.is_empty() {
+                None
+            } else if matches!(text.as_str(), "want" | "playing" | "completed" | "dropped") {
+                Some(text)
+            } else {
+                return Err(AppError::InvalidInput(
+                    "play_status 仅支持 want / playing / completed / dropped".into(),
+                ));
+            }
+        }
+        None => None,
+    };
+    let user_rating = match user_rating {
+        Some(rating) => {
+            if !rating.is_finite() || !(1.0..=5.0).contains(&rating) {
+                return Err(AppError::InvalidInput(
+                    "user_rating 需在 1.0 到 5.0 之间".into(),
+                ));
+            }
+            Some(rating)
+        }
+        None => None,
+    };
+    let short_memo = match short_memo {
+        Some(raw) => {
+            let text = raw.trim();
+            if text.is_empty() {
+                None
+            } else {
+                Some(text.chars().take(160).collect::<String>())
+            }
+        }
+        None => None,
+    };
+    let pref = GameUserPref {
+        play_status,
+        user_rating,
+        short_memo,
+    };
+    state.db.with_mut(|conn| -> AppResult<GameUserPref> {
+        let affected = conn.execute(
+            "UPDATE games SET updated_at=?1 WHERE id=?2",
+            params![Db::now(), game_id],
+        )?;
+        if affected == 0 {
+            return Err(AppError::GameNotFound(game_id));
+        }
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key=?1",
+                params![LIBRARY_USER_PREFS_KEY],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut prefs: HashMap<String, GameUserPref> = raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        prefs.insert(game_id.to_string(), pref.clone());
+        let json = serde_json::to_string(&prefs)
+            .map_err(|e| AppError::Internal(format!("序列化个人偏好失败：{e}")))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES(?1, ?2)",
+            params![LIBRARY_USER_PREFS_KEY, json],
+        )?;
+        Ok(pref.clone())
+    })
+}
+
+#[tauri::command]
+pub fn quick_toggle_game_tag(
+    state: State<'_, AppState>,
+    game_id: i64,
+    tag_id: String,
+    add: bool,
+) -> AppResult<Vec<String>> {
+    let tag = tag_id.trim().to_string();
+    if tag.is_empty() {
+        return Err(AppError::InvalidInput("tag_id 不能为空".into()));
+    }
+    state.db.with_mut(|conn| -> AppResult<Vec<String>> {
+        let tx = conn.transaction()?;
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM games WHERE id=?1",
+                params![game_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(AppError::GameNotFound(game_id));
+        }
+        let now = Db::now();
+        tx.execute(
+            "INSERT OR IGNORE INTO game_metadata(game_id, source, updated_at)
+             VALUES(?1, 'manual', ?2)",
+            params![game_id, now],
+        )?;
+        let raw: String = tx
+            .query_row(
+                "SELECT tags_json FROM game_metadata WHERE game_id=?1",
+                params![game_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| "[]".to_string());
+        let mut tags: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+        if add {
+            if !tags.iter().any(|t| t == &tag) {
+                tags.push(tag.clone());
+            }
+        } else {
+            tags.retain(|t| t != &tag);
+        }
+        let json = serde_json::to_string(&tags)
+            .map_err(|e| AppError::Internal(format!("序列化标签失败：{e}")))?;
+        tx.execute(
+            "UPDATE game_metadata SET tags_json=?1, updated_at=?2 WHERE game_id=?3",
+            params![json, now, game_id],
+        )?;
+        tx.execute(
+            "UPDATE games SET updated_at=?1 WHERE id=?2",
+            params![now, game_id],
+        )?;
+        tx.commit()?;
+        Ok(tags)
+    })
+}
+
+#[tauri::command]
+pub fn quick_paste_game_cover(state: State<'_, AppState>, game_id: i64) -> AppResult<String> {
+    let (repository_id, game_uuid) = game_meta_identity(&state, game_id)?;
+    let saved =
+        metadata::import_meta_image_from_clipboard(repository_id, &game_uuid, MetaImageKind::Cover)?;
+    state.db.with_mut(|conn| -> AppResult<()> {
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO game_metadata(game_id, source, updated_at)
+             VALUES(?1, 'manual', ?2)",
+            params![game_id, Db::now()],
+        )?;
+        let mut meta = metadata::load_game_metadata(&tx, game_id)?
+            .ok_or_else(|| AppError::Internal("创建游戏元数据行失败".into()))?;
+        meta.cover_local = Some(saved.clone());
+        meta.updated_at = Db::now();
+        metadata::save_game_metadata(&tx, &meta)?;
+        tx.execute(
+            "UPDATE games SET updated_at=?1 WHERE id=?2",
+            params![Db::now(), game_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })?;
+    Ok(saved)
+}
+
+#[tauri::command]
+pub fn get_smart_views(state: State<'_, AppState>) -> AppResult<Vec<SmartView>> {
+    state.db.with(|conn| {
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key=?1",
+                params![LIBRARY_SMART_VIEWS_KEY],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Vec<SmartView>>(s).ok())
+            .unwrap_or_default())
+    })
+}
+
+#[tauri::command]
+pub fn save_smart_views(
+    state: State<'_, AppState>,
+    views: Vec<SmartView>,
+) -> AppResult<Vec<SmartView>> {
+    let json = serde_json::to_string(&views)
+        .map_err(|e| AppError::Internal(format!("序列化智能视图失败：{e}")))?;
+    state.db.with(|conn| {
+        conn.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES(?1, ?2)",
+            params![LIBRARY_SMART_VIEWS_KEY, json],
+        )?;
+        Ok(())
+    })?;
+    Ok(views)
 }
 
 // ---------------------------------------------------------------------------

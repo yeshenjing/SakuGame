@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { api, errorText } from "../api";
+import CardContextMenu from "../components/CardContextMenu.vue";
 import EditArchiveDialog from "../components/EditArchiveDialog.vue";
 import GameCard from "../components/GameCard.vue";
 import HomeFilterPanel from "../components/HomeFilterPanel.vue";
 import HomeSearchBar from "../components/HomeSearchBar.vue";
+import LocalArtBatchDialog from "../components/LocalArtBatchDialog.vue";
 import MetadataDialog from "../components/MetadataDialog.vue";
+import QuickDrawModal from "../components/QuickDrawModal.vue";
 import {
   activeQuery,
   appliedFilter,
@@ -24,6 +27,7 @@ import {
   toggleGameSelection,
 } from "../homeSelectionState";
 import { sortGames, sortState } from "../homeSortState";
+import { viewDensity } from "../libraryEnhancements";
 import {
   consumeDrillReturn,
   homeScopeKey,
@@ -31,7 +35,14 @@ import {
   saveDrillOrigin,
   setContainerScrollTop,
 } from "../scrollMemory";
-import type { CollectionRow, GameDetail, GameRow, HomeScope, RepositoryRow } from "../types";
+import type {
+  CollectionRow,
+  GameDetail,
+  GameRow,
+  HomeScope,
+  RepositoryRow,
+  TagItem,
+} from "../types";
 
 const props = defineProps<{
   /** 全库档案（由 App.vue 统一拉取，这里不再自行查库） */
@@ -144,10 +155,19 @@ function restoreWhenReady(top: number) {
 
 onMounted(() => {
   registerScrollContainer("home", scrollEl.value);
+  void loadCustomTags();
   // 路径 A（v-if 重建：详情页 / 收藏夹页 / 搬运页返回主页）→ 消费一次下钻记忆
   const saved = consumeDrillReturn(homeScopeKey(props.scope));
   restoreWhenReady(saved?.scrollTop ?? 0);
 });
+
+async function loadCustomTags() {
+  try {
+    customTags.value = await api.getCustomTags();
+  } catch {
+    customTags.value = [];
+  }
+}
 
 /** 点开卡片前记录来源与滚动位置，供详情页「← 返回」恢复 */
 function onOpenCard(id: number) {
@@ -232,6 +252,33 @@ async function onEditRefresh() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 卡片右键快捷菜单 / 批量封面弹窗 / 随机抽 3 款弹窗
+// ---------------------------------------------------------------------------
+
+const contextMenuOpen = ref(false);
+const contextMenuGame = ref<GameRow | null>(null);
+const contextMenuX = ref(0);
+const contextMenuY = ref(0);
+const customTags = ref<TagItem[]>([]);
+const localArtOpen = ref(false);
+const quickDrawOpen = ref(false);
+
+function onCardContextMenu(payload: { game: GameRow; x: number; y: number }) {
+  contextMenuGame.value = payload.game;
+  contextMenuX.value = payload.x;
+  contextMenuY.value = payload.y;
+  contextMenuOpen.value = true;
+}
+
+function onContextMenuClose() {
+  contextMenuOpen.value = false;
+}
+
+function onContextMenuUpdated() {
+  emit("refreshGames");
+}
+
 // 路径 B（同实例切换：已在主页时侧栏平级切换 scope）→ 置顶
 watch(
   () => props.scope,
@@ -267,6 +314,8 @@ onUnmounted(() => {
       :scope="scope"
       @toast="(text, error) => emit('toast', text, error)"
       @collections-changed="emit('collectionsChanged')"
+      @open-local-art-batch="localArtOpen = true"
+      @open-quick-draw="quickDrawOpen = true"
     >
       <HomeSearchBar />
     </HomeFilterPanel>
@@ -293,17 +342,19 @@ onUnmounted(() => {
           <button v-if="hasQuery" type="button" @click="clearSearch()">清除搜索</button>
         </div>
       </div>
-      <div class="grid" v-else>
+      <div class="grid" :class="'density-' + viewDensity" v-else>
         <GameCard
           v-for="g in sortedGames"
           :key="g.id"
           :game="g"
           :selectable="selectionMode"
           :selected="isGameSelected(g.id)"
+          :density="viewDensity"
           @open="onOpenCard"
           @toggle-select="toggleGameSelection"
           @download-meta="onQuickDownloadMeta"
           @edit="onQuickEdit"
+          @context-menu="onCardContextMenu"
         />
       </div>
     </div>
@@ -331,6 +382,35 @@ onUnmounted(() => {
       @refresh="onEditRefresh"
       @toast="(text, error) => emit('toast', text, error)"
       @collections-changed="emit('collectionsChanged')"
+    />
+
+    <CardContextMenu
+      :open="contextMenuOpen"
+      :game="contextMenuGame"
+      :x="contextMenuX"
+      :y="contextMenuY"
+      :custom-tags="customTags"
+      @close="onContextMenuClose"
+      @open-detail="onOpenCard"
+      @edit="onQuickEdit"
+      @updated="onContextMenuUpdated"
+      @toast="(text, error) => emit('toast', text, error)"
+    />
+
+    <LocalArtBatchDialog
+      :open="localArtOpen"
+      :games="games"
+      @close="localArtOpen = false"
+      @refresh="emit('refreshGames')"
+      @toast="(text, error) => emit('toast', text, error)"
+    />
+
+    <QuickDrawModal
+      :open="quickDrawOpen"
+      :pool="finalGames"
+      @close="quickDrawOpen = false"
+      @open-detail="onOpenCard"
+      @toast="(text, error) => emit('toast', text, error)"
     />
   </div>
 </template>

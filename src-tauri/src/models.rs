@@ -427,6 +427,27 @@ pub struct GameRow {
     /// 是否存在已翻译译文（供主页卡片「已译」徽章与筛选使用）
     #[serde(default)]
     pub has_translation: bool,
+    /// 是否已有真实本地封面（`game_metadata.cover_local` 非空）
+    #[serde(default)]
+    pub has_real_cover: bool,
+    /// 样本图本地路径（`samples_json` 前 6 条非空 `local_path`）
+    #[serde(default)]
+    pub meta_samples: Vec<String>,
+    /// 最近游玩时间（游戏级 `status='ok'` 版本 `last_played_at` 最大值）
+    #[serde(default)]
+    pub last_played_at: Option<String>,
+    /// 累计游玩时长（秒，游戏级 `status='ok'` 版本之和）
+    #[serde(default)]
+    pub total_play_secs: i64,
+    /// 个人游玩状态（`want` / `playing` / `completed` / `dropped`）
+    #[serde(default)]
+    pub play_status: Option<String>,
+    /// 个人评分（1.0..=5.0）
+    #[serde(default)]
+    pub user_rating: Option<f64>,
+    /// 个人短评（最多 160 字）
+    #[serde(default)]
+    pub short_memo: Option<String>,
 }
 
 /// 收藏夹行（v11；一个游戏可同时属于多个收藏夹）
@@ -1334,4 +1355,80 @@ pub struct RecommendPoolCount {
     pub pool_total: usize,
     pub library_total: usize,
     pub cooldown_count: usize,
+}
+
+// ---------------------------------------------------------------------------
+// 游戏库优化：个人偏好 / 智能视图 / 本地素材提取
+// ---------------------------------------------------------------------------
+
+/// 个人游玩状态 / 评分 / 短评（持久化在 `settings["library_user_prefs"]`）
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GameUserPref {
+    pub play_status: Option<String>,
+    pub user_rating: Option<f64>,
+    pub short_memo: Option<String>,
+}
+
+/// 智能视图（持久化在 `settings["library_smart_views"]`）
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SmartView {
+    pub id: String,
+    pub name: String,
+    pub filter_json: String,
+    pub sort_field: Option<String>,
+    pub sort_direction: Option<String>,
+    pub scope_kind: Option<String>,
+    pub scope_id: Option<i64>,
+}
+
+/// 本地素材候选（从游戏目录扫描得到的可导入图片）
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LocalArtCandidate {
+    pub id: String,
+    pub source_path: String,
+    pub label: String,
+    pub kind: String,
+    pub encrypted: bool,
+    pub preview_path: String,
+    pub size_bytes: u64,
+}
+
+/// 单游戏本地素材提取结果
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ExtractArtResult {
+    pub game_id: i64,
+    pub cover_path: Option<String>,
+    pub cover_updated: bool,
+    pub samples_added: usize,
+    pub total_samples: usize,
+    pub code_filled: Option<String>,
+}
+
+/// 批量本地素材提取进度事件（`local-art://progress`）
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LocalArtProgressEvent {
+    pub done: usize,
+    pub total: usize,
+    pub updated_covers: usize,
+    pub updated_samples: usize,
+    pub updated_codes: usize,
+    pub current_name: String,
+}
+
+/// 批量本地素材提取汇总
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct BatchLocalArtSummary {
+    pub total: usize,
+    pub updated_covers: usize,
+    pub updated_samples: usize,
+    pub updated_codes: usize,
+    pub skipped_existing: usize,
+    pub no_art_found: usize,
+    pub updated_game_ids: Vec<i64>,
 }

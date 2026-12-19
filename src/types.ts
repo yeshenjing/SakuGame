@@ -57,6 +57,72 @@ export interface NewRepository {
   storage_type?: StorageType;
 }
 
+/** 游戏库优化：个人游玩进度状态 */
+export type PlayProgressStatus = "want" | "playing" | "completed" | "dropped";
+
+/** 游戏库优化：卡片视图密度 */
+export type ViewDensity = "gallery" | "normal" | "compact";
+
+/** 游戏库优化：单游戏用户偏好（状态 / 个人评分 / 短评） */
+export interface GameUserPref {
+  play_status: PlayProgressStatus | null;
+  user_rating: number | null;
+  short_memo: string | null;
+}
+
+/** 游戏库优化：本地封面 / 样本候选 */
+export interface LocalArtCandidate {
+  id: string;
+  source_path: string;
+  label: string;
+  kind: string;
+  encrypted: boolean;
+  preview_path: string;
+  size_bytes: number;
+}
+
+/** 游戏库优化：从本地文件提取封面的结果 */
+export interface ExtractArtResult {
+  game_id: number;
+  cover_path: string | null;
+  cover_updated: boolean;
+  samples_added: number;
+  total_samples: number;
+  code_filled: string | null;
+}
+
+/** 游戏库优化：批量提取本地封面进度事件 */
+export interface LocalArtProgressEvent {
+  done: number;
+  total: number;
+  updated_covers: number;
+  updated_samples: number;
+  updated_codes: number;
+  current_name: string;
+}
+
+/** 游戏库优化：批量提取本地封面汇总 */
+export interface BatchLocalArtSummary {
+  total: number;
+  updated_covers: number;
+  updated_samples: number;
+  updated_codes: number;
+  skipped_existing: number;
+  no_art_found: number;
+  updated_game_ids: number[];
+}
+
+/** 游戏库优化：智能视图（保存的筛选 + 排序） */
+export interface SmartView {
+  id: string;
+  name: string;
+  filter_json: string;
+  sort_field: string | null;
+  sort_direction: string | null;
+  scope_kind: string | null;
+  scope_id: number | null;
+}
+
 /** 档案行（= 游戏标识层，1 游戏 1 行） */
 export interface GameRow {
   id: number;
@@ -111,6 +177,20 @@ export interface GameRow {
   game_engine?: string;
   /** 是否存在已翻译译文 */
   has_translation?: boolean;
+  /** 游戏库优化：是否有真实封面（非占位图） */
+  has_real_cover?: boolean;
+  /** 游戏库优化：元数据样本图路径列表 */
+  meta_samples?: string[];
+  /** 游戏库优化：最近游玩时间（ISO 字符串；null = 从未游玩） */
+  last_played_at?: string | null;
+  /** 游戏库优化：累计游玩时长（秒） */
+  total_play_secs?: number;
+  /** 游戏库优化：个人游玩进度状态 */
+  play_status?: PlayProgressStatus | null;
+  /** 游戏库优化：个人评分 */
+  user_rating?: number | null;
+  /** 游戏库优化：个人短评 */
+  short_memo?: string | null;
 }
 
 /** 版本内的可执行文件 */

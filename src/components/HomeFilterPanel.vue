@@ -4,6 +4,7 @@ import catalog from "../../shared/catalog/catalog.json";
 import { api, errorText } from "../api";
 import DualStateFilterDropdown, { type DualFilterOption } from "./DualStateFilterDropdown.vue";
 import HomeSortControl from "./HomeSortControl.vue";
+import QuickCategoryBar from "./QuickCategoryBar.vue";
 import {
   UNCONFIGURED_LANGUAGE,
   UNCONFIGURED_LANGUAGE_LABEL,
@@ -31,6 +32,7 @@ import {
   selectedGameIds,
   selectionMode,
 } from "../homeSelectionState";
+import { setViewDensity, viewDensity, type ViewDensity } from "../libraryEnhancements";
 import { sortCollections } from "../collectionSortState";
 import type {
   ActiveCatalog,
@@ -62,6 +64,10 @@ const emit = defineEmits<{
   toast: [text: string, error?: boolean];
   /** 批量增删关系后请求 App 轻量刷新收藏夹（徽章 / 视图同步） */
   collectionsChanged: [];
+  /** 打开批量本地封面提取弹窗 */
+  openLocalArtBatch: [];
+  /** 打开随机抽 3 款弹窗 */
+  openQuickDraw: [];
 }>();
 
 // ---------------------------------------------------------------------------
@@ -85,6 +91,10 @@ function syncDraft() {
   draft.excludeLanguages = [...appliedFilter.excludeLanguages];
   draft.includeEngines = [...appliedFilter.includeEngines];
   draft.translationStatus = appliedFilter.translationStatus;
+  // 兼容新增的游玩状态 / 封面状态条件，避免确认筛选时把直达条件覆盖丢失
+  draft.includePlayStatuses = [...(appliedFilter.includePlayStatuses ?? [])];
+  draft.excludePlayStatuses = [...(appliedFilter.excludePlayStatuses ?? [])];
+  draft.coverStatus = appliedFilter.coverStatus ?? "all";
 }
 
 watch(filterPanelOpen, (open) => {
@@ -97,6 +107,14 @@ watch(filterPanelOpen, (open) => {
 watch(appliedFilter, syncDraft, { deep: true });
 
 const activeCount = computed(() => countActiveFilters(appliedFilter));
+const missingRealCoverCount = computed(
+  () => props.games.filter((g) => !g.has_real_cover).length,
+);
+const densityOptions: Array<{ value: ViewDensity; label: string }> = [
+  { value: "gallery", label: "画廊" },
+  { value: "normal", label: "标准" },
+  { value: "compact", label: "紧凑" },
+];
 
 function togglePanel() {
   if (!filterPanelOpen.value) syncDraft();
@@ -396,6 +414,37 @@ onUnmounted(() => {
       <span class="result-count"
         >{{ scopeLabel }} · <strong>{{ filteredCount }}</strong> / {{ scopedTotal }}</span
       >
+      <div class="density-switch" role="group" aria-label="视图密度">
+        <button
+          v-for="opt in densityOptions"
+          :key="opt.value"
+          type="button"
+          :class="{ active: viewDensity === opt.value }"
+          :title="`切换到${opt.label}密度`"
+          @click="setViewDensity(opt.value)"
+        >
+          {{ opt.label }}
+        </button>
+      </div>
+      <button
+        type="button"
+        class="filter-trigger-btn quick-draw-btn"
+        title="从当前筛选结果中随机抽 3 款"
+        @click="emit('openQuickDraw')"
+      >
+        <span>🎲 抽 3 款</span>
+      </button>
+      <button
+        type="button"
+        class="filter-trigger-btn fill-cover-btn"
+        title="批量提取本地封面并快速微调"
+        @click="emit('openLocalArtBatch')"
+      >
+        <span>🖼 补全封面</span>
+        <span v-if="missingRealCoverCount > 0" class="filter-count-dot">
+          {{ missingRealCoverCount }}
+        </span>
+      </button>
       <HomeSortControl />
       <button
         type="button"
@@ -426,6 +475,12 @@ onUnmounted(() => {
         <span v-if="activeCount > 0" class="filter-count-dot">{{ activeCount }}</span>
       </button>
     </div>
+
+    <QuickCategoryBar
+      :games="games"
+      :scope="scope"
+      @toast="(t, e) => emit('toast', t, e)"
+    />
 
     <!-- 展开面板：方案 A 紧凑一行（双态下拉 + 平铺有限集），无摘要条 -->
     <section

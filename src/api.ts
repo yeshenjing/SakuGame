@@ -8,6 +8,7 @@ import type {
   AppPathsInfo,
   AppUpdateInfo,
   ArchivePreflightResult,
+  BatchLocalArtSummary,
   BlocklistRow,
   CacheConfig,
   CacheUsage,
@@ -22,11 +23,15 @@ import type {
   EvictionFeedbackPayload,
   EvictionPlanResult,
   ExeCandidate,
+  ExtractArtResult,
   GameDetail,
   GameMetadataPatch,
   GameRow,
+  GameUserPref,
   LauncherInfo,
   LaunchMode,
+  LocalArtCandidate,
+  LocalArtProgressEvent,
   MetadataConflictChoice,
   MetadataDetailSection,
   MetadataFetchOutcome,
@@ -36,6 +41,7 @@ import type {
   MissingGameRow,
   NetworkConfig,
   NewRepository,
+  PlayProgressStatus,
   PlayStateEvent,
   PluginInfo,
   PluginPythonStatus,
@@ -47,6 +53,7 @@ import type {
   ScanProgress,
   ScanSummary,
   SearchHint,
+  SmartView,
   TagItem,
   TranslationBatchResult,
   TranslationConfig,
@@ -463,6 +470,34 @@ export const api = {
   cheatBackupSaves: () => invoke<CheatBackupResult>("cheat_backup_saves"),
   cheatOpenSaveDir: (backups: boolean) =>
     invoke<void>("cheat_open_save_dir", { backups }),
+
+  // ---- 游戏库优化：本地封面提取 ----
+  extractGameLocalArt: (gameId: number, overwriteCover = false, maxSamples = 5) =>
+    invoke<ExtractArtResult>("extract_game_local_art", { gameId, overwriteCover, maxSamples }),
+  listGameLocalArtCandidates: (gameId: number) =>
+    invoke<LocalArtCandidate[]>("list_game_local_art_candidates", { gameId }),
+  applyLocalArtCandidate: (gameId: number, sourcePath: string, kind: "cover" | "sample") =>
+    invoke<string>("apply_local_art_candidate", { gameId, sourcePath, kind }),
+  batchExtractLocalArt: (overwriteExistingRealCover = false, fillCodes = true, maxSamples = 5) =>
+    invoke<BatchLocalArtSummary>("batch_extract_local_art", {
+      overwriteExistingRealCover,
+      fillCodes,
+      maxSamples,
+    }),
+
+  // ---- 游戏库优化：用户偏好 / 快捷操作 / 智能视图 ----
+  setGameUserPref: (
+    gameId: number,
+    playStatus: PlayProgressStatus | null,
+    userRating: number | null,
+    shortMemo: string | null,
+  ) =>
+    invoke<GameUserPref>("set_game_user_pref", { gameId, playStatus, userRating, shortMemo }),
+  quickToggleGameTag: (gameId: number, tagId: string, add: boolean) =>
+    invoke<string[]>("quick_toggle_game_tag", { gameId, tagId, add }),
+  quickPasteGameCover: (gameId: number) => invoke<string>("quick_paste_game_cover", { gameId }),
+  getSmartViews: () => invoke<SmartView[]>("get_smart_views"),
+  saveSmartViews: (views: SmartView[]) => invoke<SmartView[]>("save_smart_views", { views }),
 };
 
 export function onScanProgress(cb: (p: ScanProgress) => void): Promise<UnlistenFn> {
@@ -504,6 +539,13 @@ export function onMetadataProgress(
 /** v0.5.0：游玩状态变化（starting / playing / idle，结束类事件可能带 reason） */
 export function onPlayState(cb: (p: PlayStateEvent) => void): Promise<UnlistenFn> {
   return listen<PlayStateEvent>("play://state", (e) => cb(e.payload));
+}
+
+/** 游戏库优化：本地封面批量提取进度 */
+export function onLocalArtProgress(
+  cb: (p: LocalArtProgressEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<LocalArtProgressEvent>("local-art://progress", (e) => cb(e.payload));
 }
 
 /** 把后端 AppError（{ kind, message }）转成可读文本 */

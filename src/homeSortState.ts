@@ -5,18 +5,28 @@
  * 全库共用一个排序状态——切换仓库 / 缓存 / 全部范围、进入详情页返回均保持。
  *
  * 排序口径（已由珱垣拍板）：
- *   - 支持维度：编号 / 标题名 / 档案时间 / 发售日；默认 `编号 + 顺序`。
+ *   - 支持维度：编号 / 标题名 / 档案时间 / 发售日 / 个人评分 / 最近游玩 /
+ *     未玩优先 / 体积大小 / 随机洗牌；默认 `编号 + 顺序`。
  *   - 顺延链固定为 `编号 → 标题名 → 档案时间 → 发售日 → 游戏 id 升序`，主维度跳过。
  *   - 缺失值永远沉底（无论顺序还是逆序）；逆序只反转主排序维度。
  */
-import { reactive } from "vue";
+import { reactive, ref } from "vue";
 import type { GameRow } from "./types";
 
 // ---------------------------------------------------------------------------
 // 状态与持久化
 // ---------------------------------------------------------------------------
 
-export type SortField = "code" | "title" | "archive_time" | "release_date";
+export type SortField =
+  | "code"
+  | "title"
+  | "archive_time"
+  | "release_date"
+  | "user_rating"
+  | "last_played"
+  | "unplayed"
+  | "size"
+  | "random";
 export type SortDirection = "normal" | "reverse";
 
 export interface SortState {
@@ -26,7 +36,17 @@ export interface SortState {
 
 const STORAGE_KEY = "saku.home.sort";
 const DEFAULT_SORT: SortState = { field: "code", direction: "normal" };
-const SORT_FIELDS: SortField[] = ["code", "title", "archive_time", "release_date"];
+const SORT_FIELDS: SortField[] = [
+  "code",
+  "title",
+  "archive_time",
+  "release_date",
+  "user_rating",
+  "last_played",
+  "unplayed",
+  "size",
+  "random",
+];
 const SORT_DIRECTIONS: SortDirection[] = ["normal", "reverse"];
 
 function isSortField(value: unknown): value is SortField {
@@ -62,6 +82,17 @@ function persistSort(state: SortState) {
 
 /** 全局排序状态（响应式；所有主页卡片墙共用） */
 export const sortState = reactive<SortState>(loadSortState());
+
+/** 随机洗牌种子（`sortGames` 读取它，保证 Vue computed 能响应重排） */
+export const randomSeed = ref<number>(Date.now());
+
+/** 重新随机洗牌：更新种子并把排序维度切到「随机」，同时持久化 */
+export function reshuffleRandom(): void {
+  const now = Date.now();
+  randomSeed.value = now === randomSeed.value ? now + 1 : now;
+  sortState.field = "random";
+  persistSort({ ...sortState });
+}
 
 /** 整体设置排序（维度 + 方向） */
 export function setSort(field: SortField, direction: SortDirection) {
@@ -126,9 +157,24 @@ interface SortKeys {
   title: string;
   archiveMinute: number | null;
   releaseKey: number | null;
+  userRating: number | null;
+  lastPlayed: string | null;
+  unplayed: boolean;
+  size: number;
+  random: number;
 }
 
-function buildKeys(game: GameRow): SortKeys {
+/** 基于 game.id 与随机种子的确定性 32 位哈希 */
+function randomRank(id: number, seed: number): number {
+  let h = (id | 0) ^ Math.imul((seed | 0) + 0x9e3779b9, 0x85ebca6b);
+  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+  return (h ^ (h >>> 16)) >>> 0;
+}
+
+function buildKeys(game: GameRow, seed: number): SortKeys {
+  const lastPlayed =
+    game.last_played_at && game.last_played_at.trim() ? game.last_played_at.trim() : null;
   return {
     code: parseCodeKey(game),
     title: game.display_name,
@@ -137,6 +183,11 @@ function buildKeys(game: GameRow): SortKeys {
         ? null
         : Math.floor(game.archive_time_secs / 60),
     releaseKey: game.meta_release_date_key ?? null,
+    userRating: game.user_rating ?? game.meta_rating ?? null,
+    lastPlayed,
+    unplayed: (game.total_play_secs ?? 0) === 0 && !game.last_played_at,
+    size: game.size_bytes ?? 0,
+    random: randomRank(game.id, seed),
   };
 }
 
@@ -150,6 +201,16 @@ function hasValue(field: SortField, keys: SortKeys): boolean {
       return keys.archiveMinute !== null;
     case "release_date":
       return keys.releaseKey !== null;
+    case "user_rating":
+      return keys.userRating !== null;
+    case "last_played":
+      return keys.lastPlayed !== null;
+    case "unplayed":
+      return true;
+    case "size":
+      return true;
+    case "random":
+      return true;
   }
 }
 
@@ -164,6 +225,10 @@ function cmpBigInt(a: bigint, b: bigint): number {
 }
 
 function cmpNumber(a: number, b: number): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function cmpString(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
@@ -206,6 +271,22 @@ function compareByField(field: SortField, a: SortKeys, b: SortKeys): number {
     case "release_date":
       // normal：最新发售在前（大在前）
       return -cmpNumber(a.releaseKey as number, b.releaseKey as number);
+    case "user_rating":
+      // normal：高分在前（个人评分优先，缺失回退 meta_rating）
+      return -cmpNumber(a.userRating as number, b.userRating as number);
+    case "last_played":
+      // normal：最近玩过在前（字符串倒序）
+      return -cmpString(a.lastPlayed as string, b.lastPlayed as string);
+    case "unplayed":
+      // normal：未玩优先
+      if (a.unplayed === b.unplayed) return 0;
+      return a.unplayed ? -1 : 1;
+    case "size":
+      // normal：体积大在前
+      return -cmpNumber(a.size, b.size);
+    case "random":
+      // normal：按确定性哈希升序打散（逆序仍保持打散）
+      return cmpNumber(a.random, b.random);
   }
 }
 
@@ -225,7 +306,9 @@ const FALLBACK_CHAIN: SortField[] = ["code", "title", "archive_time", "release_d
  *   3. 仍相同则按 `game.id` 升序保证严格确定性。
  */
 export function sortGames(list: GameRow[], state: SortState = sortState): GameRow[] {
-  const rows = list.map((game) => ({ game, keys: buildKeys(game) }));
+  // 明确读取 randomSeed.value：让调用方的 Vue computed 建立响应依赖，洗牌时可自动重排
+  const seed = randomSeed.value;
+  const rows = list.map((game) => ({ game, keys: buildKeys(game, seed) }));
   const primary = state.field;
   const reverse = state.direction === "reverse";
 

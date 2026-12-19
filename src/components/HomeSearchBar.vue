@@ -6,6 +6,7 @@ import {
   removeHistory,
   searchDraft,
   searchHistory,
+  setLiveSearch,
   submitSearch,
 } from "../homeFilterState";
 
@@ -13,8 +14,24 @@ const wrapEl = ref<HTMLElement | null>(null);
 const inputEl = ref<HTMLInputElement | null>(null);
 const historyOpen = ref(false);
 
+let liveTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearLiveTimer() {
+  if (liveTimer !== null) {
+    clearTimeout(liveTimer);
+    liveTimer = null;
+  }
+}
+
 function onInput(event: Event) {
-  searchDraft.value = (event.target as HTMLInputElement).value;
+  const value = (event.target as HTMLInputElement).value;
+  searchDraft.value = value;
+  // 150ms 防抖即打即出（不写搜索历史）
+  clearLiveTimer();
+  liveTimer = setTimeout(() => {
+    liveTimer = null;
+    setLiveSearch(value);
+  }, 150);
 }
 
 /** 唤起历史下拉（无历史时不打开） */
@@ -37,19 +54,24 @@ function onClickInput() {
  * 下拉**保持展开**，方便连续点选多条做增量拼接；收起只由「点击输入框以外」或 Esc 触发。
  */
 function pickHistory(entry: string) {
+  clearLiveTimer();
   const current = searchDraft.value;
-  searchDraft.value = current.trim() ? `${current.replace(/\s+$/, "")} ${entry}` : entry;
+  const next = current.trim() ? `${current.replace(/\s+$/, "")} ${entry}` : entry;
+  searchDraft.value = next;
+  setLiveSearch(next);
   openHistory();
   inputEl.value?.focus();
 }
 
 /** 提交搜索（Enter / 点「搜索」）：用户已发起搜索，收起下拉让出结果区 */
 function submit() {
+  clearLiveTimer();
   submitSearch(searchDraft.value);
   historyOpen.value = false;
 }
 
 function onClear() {
+  clearLiveTimer();
   clearSearch();
   inputEl.value?.focus();
   openHistory();
@@ -78,6 +100,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  clearLiveTimer();
   document.removeEventListener("mousedown", onDocumentMouseDown);
 });
 </script>
@@ -93,7 +116,7 @@ onUnmounted(() => {
         ref="inputEl"
         class="search-input"
         :value="searchDraft"
-        placeholder="搜索编号、标题、标签、品牌、原画、脚本、声优、音乐…"
+        placeholder="搜索标题、RJ编号、标签、拼音首字母、备注…"
         autocomplete="off"
         @input="onInput"
         @focus="onFocus"

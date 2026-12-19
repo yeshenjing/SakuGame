@@ -233,7 +233,7 @@ pub fn repo_meta_dir(repo_id: i64) -> AppResult<PathBuf> {
     Ok(saku_meta_root()?.join(repo_id.to_string()))
 }
 
-pub fn game_meta_dir(repo_id: i64, game_uuid: &str) -> AppResult<PathBuf> {
+pub(crate) fn game_meta_dir(repo_id: i64, game_uuid: &str) -> AppResult<PathBuf> {
     Ok(repo_meta_dir(repo_id)?.join(game_uuid))
 }
 

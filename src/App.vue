@@ -15,7 +15,15 @@ import SettingsView from "./views/SettingsView.vue";
 import WordCloudView from "./views/WordCloudView.vue";
 import { api, errorText, onScanFinished, onTransferState } from "./api";
 import { isPinnedInSidebar } from "./collectionPin";
-import { jumpToSearchNoHistory, jumpToTagFilter, jumpToWorkTypeFilter } from "./homeFilterState";
+import {
+  applyFilter,
+  deserializeFilter,
+  jumpToSearchNoHistory,
+  jumpToTagFilter,
+  jumpToWorkTypeFilter,
+} from "./homeFilterState";
+import { setSort, type SortDirection, type SortField } from "./homeSortState";
+import { deleteSmartView, loadSmartViews, smartViews } from "./libraryEnhancements";
 import { recordGameView } from "./viewHistoryState";
 import {
   clearScrollMemory,
@@ -30,6 +38,7 @@ import type {
   GameRow,
   HomeScope,
   RepositoryRow,
+  SmartView,
   ViewKey,
 } from "./types";
 
@@ -306,6 +315,60 @@ function openGame(id: number, origin: "home" | "transfer" | "recommend" | "histo
   view.value = "detail";
 }
 
+// ---------------------------------------------------------------------------
+// 智能视图（保存的筛选 + 排序 + 范围）
+// ---------------------------------------------------------------------------
+
+const SORT_FIELD_VALUES: readonly SortField[] = [
+  "code",
+  "title",
+  "archive_time",
+  "release_date",
+  "user_rating",
+  "last_played",
+  "unplayed",
+  "size",
+  "random",
+];
+
+function isSortField(value: string): value is SortField {
+  return (SORT_FIELD_VALUES as readonly string[]).includes(value);
+}
+
+function scopeFromSmartView(v: SmartView): HomeScope {
+  switch (v.scope_kind) {
+    case "local":
+      return { kind: "local" };
+    case "cache":
+      return { kind: "cache" };
+    case "repo":
+      return v.scope_id !== null ? { kind: "repo", repoId: v.scope_id } : { kind: "all" };
+    case "collection":
+      return v.scope_id !== null
+        ? { kind: "collection", collectionId: v.scope_id }
+        : { kind: "all" };
+    default:
+      return { kind: "all" };
+  }
+}
+
+function onApplySmartView(v: SmartView) {
+  applyFilter(deserializeFilter(v.filter_json));
+  if (v.sort_field && isSortField(v.sort_field)) {
+    const direction: SortDirection = v.sort_direction === "reverse" ? "reverse" : "normal";
+    setSort(v.sort_field, direction);
+  }
+  clearScrollMemory();
+  homeScope.value = scopeFromSmartView(v);
+  ensureScopeValid();
+  view.value = "home";
+  selectedGameId.value = null;
+}
+
+function onDeleteSmartView(id: string) {
+  void deleteSmartView(id);
+}
+
 /** 详情页「← 返回」：回到来源列表页（主页 / 搬运页），命中记忆则恢复原滚动位置 */
 function closeDetail() {
   navigate(detailOrigin.value);
@@ -340,6 +403,7 @@ function onJumpSearch(keyword: string) {
 
 onMounted(async () => {
   registerScrollContainer("main", mainEl.value);
+  void loadSmartViews();
   await reload();
   unlisteners.push(
     await onScanFinished(() => {
@@ -372,9 +436,12 @@ onUnmounted(() => {
       :repositories="repositories"
       :collections="collections"
       :counts="counts"
+      :smart-views="smartViews"
       @navigate="navigate"
       @select-scope="selectScope"
       @create-collection="openCreateCollectionModal"
+      @apply-smart-view="onApplySmartView"
+      @delete-smart-view="onDeleteSmartView"
     />
 
     <!-- 自定义无边框标题栏 -->

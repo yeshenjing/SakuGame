@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { pinnedCollectionsOf } from "../collectionPin";
-import type { CollectionRow, HomeScope, RepositoryRow } from "../types";
+import type { CollectionRow, HomeScope, RepositoryRow, SmartView } from "../types";
 
 const props = defineProps<{
   /** 当前高亮项：`all` | `local` | `cache` | `repo:<id>` | `collection:<id>` | `collections` | `transfer` | `settings` | `recommend` | `history` | `wordcloud` */
@@ -11,12 +11,16 @@ const props = defineProps<{
   collections?: CollectionRow[];
   /** 侧栏徽章计数（由 App.vue 统一计算） */
   counts: { all: number; local: number; cache: number; byRepo: Record<number, number> };
+  /** 智能视图（保存的筛选 + 排序 + 范围） */
+  smartViews?: SmartView[];
 }>();
 
 const emit = defineEmits<{
   navigate: [key: "collections" | "transfer" | "settings" | "recommend" | "history" | "wordcloud"];
   selectScope: [scope: HomeScope];
   createCollection: [];
+  applySmartView: [view: SmartView];
+  deleteSmartView: [id: string];
 }>();
 
 /** 仓库折叠：前 2 个常显，第 3 个起折叠进「... 展开其余 N 个」 */
@@ -45,6 +49,7 @@ const totalCollectionsCount = computed(() => props.collections?.length ?? 0);
 
 /** 置顶收藏夹（v0.6.0：规则抽到 collectionPin.ts，与 App.vue 高亮判定共用同一实现） */
 const pinnedCollections = computed(() => pinnedCollectionsOf(props.collections ?? []));
+const smartViewList = computed(() => props.smartViews ?? []);
 </script>
 
 <template>
@@ -212,6 +217,50 @@ const pinnedCollections = computed(() => pinnedCollectionsOf(props.collections ?
 
         <div v-else class="pin-empty-hint">暂无置顶收藏</div>
       </div>
+
+      <template v-if="smartViewList.length > 0">
+        <div class="nav-heading nav-heading-gap">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3 6.4 20.2l1.1-6.2L3 9.6l6.2-.9z" />
+          </svg>
+          <span>智能视图</span>
+        </div>
+
+        <div class="nav-tree smart-view-list">
+          <div
+            v-for="v in smartViewList"
+            :key="v.id"
+            class="nav-item smart-view-item"
+            role="button"
+            tabindex="0"
+            :title="`应用智能视图「${v.name}」`"
+            @click="emit('applySmartView', v)"
+            @keydown.enter.prevent="emit('applySmartView', v)"
+            @keydown.space.prevent="emit('applySmartView', v)"
+          >
+            <svg
+              class="nav-icon"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+            >
+              <path d="M4 6h16M7 12h10M10 18h4" />
+            </svg>
+            <span class="nav-label">{{ v.name }}</span>
+            <button
+              type="button"
+              class="smart-view-del"
+              :title="`删除智能视图「${v.name}」`"
+              :aria-label="`删除智能视图「${v.name}」`"
+              @click.stop="emit('deleteSmartView', v.id)"
+              @keydown.enter.stop.prevent="emit('deleteSmartView', v.id)"
+            >
+              ×
+            </button>
+          </div>
+        </div>
+      </template>
 
       <div class="nav-section">工具</div>
 

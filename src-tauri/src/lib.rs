@@ -9,6 +9,7 @@ pub mod db;
 pub mod error;
 pub mod hdd_writer;
 pub mod locator;
+pub mod local_art;
 pub mod logger;
 pub mod metadata;
 pub mod models;
@@ -265,6 +266,16 @@ pub fn run() {
             commands::cheat_send_command,
             commands::cheat_backup_saves,
             commands::cheat_open_save_dir,
+            // 游戏库优化：本地素材提取 / 个人偏好 / 智能视图
+            commands::extract_game_local_art,
+            commands::list_game_local_art_candidates,
+            commands::apply_local_art_candidate,
+            commands::batch_extract_local_art,
+            commands::set_game_user_pref,
+            commands::quick_toggle_game_tag,
+            commands::quick_paste_game_cover,
+            commands::get_smart_views,
+            commands::save_smart_views,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
