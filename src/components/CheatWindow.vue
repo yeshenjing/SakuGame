@@ -167,16 +167,39 @@ const selectedActor = computed<LiveCheatActor | null>(() => {
   return actors.value.find((a) => a.id === selectedActorId.value) ?? actors.value[0];
 });
 
+let lastActorSnap: { id: number; level: number; exp: number; params: number[] } | null = null;
+
 watch(selectedActor, (a) => {
   if (!a) return;
+  const switched = !lastActorSnap || lastActorSnap.id !== a.id;
   selectedActorId.value = a.id;
-  levelInput.value = String(a.level);
-  expInput.value = String(a.exp ?? 0);
-  const pd: Record<number, string> = {};
-  (a.params || []).forEach((v, idx) => {
-    pd[idx] = String(v);
-  });
-  paramDraft.value = pd;
+  const curExp = a.exp ?? 0;
+  const curParams = a.params || [];
+  if (switched || lastActorSnap.level !== a.level) {
+    levelInput.value = String(a.level);
+  }
+  if (switched || lastActorSnap.exp !== curExp) {
+    expInput.value = String(curExp);
+  }
+  if (switched) {
+    const pd: Record<number, string> = {};
+    curParams.forEach((v, idx) => {
+      pd[idx] = String(v);
+    });
+    paramDraft.value = pd;
+  } else {
+    curParams.forEach((v, idx) => {
+      if (lastActorSnap!.params[idx] !== v) {
+        paramDraft.value[idx] = String(v);
+      }
+    });
+  }
+  lastActorSnap = {
+    id: a.id,
+    level: a.level,
+    exp: curExp,
+    params: [...curParams],
+  };
 });
 
 async function sendCmd(cmd: Record<string, unknown>) {
@@ -252,14 +275,17 @@ watch(activeTab, (tab) => {
 });
 
 let firstSyncDone = false;
+let lastServerGold: number | null = null;
 async function pollLive() {
   try {
     const snap = await api.cheatLiveState();
     snapshot.value = snap;
 
-    if (!goldFocused.value) {
-      goldInput.value = String(snap.gold ?? 0);
+    const nextGold = snap.gold ?? 0;
+    if (lastServerGold === null || (!goldFocused.value && nextGold !== lastServerGold)) {
+      goldInput.value = String(nextGold);
     }
+    lastServerGold = nextGold;
     if (!firstSyncDone && snap.toggles) {
       firstSyncDone = true;
       hpLockValInput.value = String(snap.toggles.hpLockVal ?? 9999);
@@ -2012,6 +2038,12 @@ onBeforeUnmount(() => {
   border-color: var(--accent);
 }
 
+.mt-window input.mt-input[type="number"]::-webkit-inner-spin-button,
+.mt-window input.mt-input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
 .w-gold {
   width: 108px;
 }
@@ -2026,7 +2058,7 @@ onBeforeUnmount(() => {
 }
 
 .w-cell {
-  width: 64px;
+  width: 76px;
   height: 21px;
 }
 

@@ -982,7 +982,13 @@
           var target2 = parseInt(cmd.value, 10);
           if (ap2 && isFinite(pidx2) && isFinite(target2)) {
             var cur2 = ap2.param(pidx2);
-            ap2.addParam(pidx2, target2 - cur2);
+            var rate2 = 1;
+            try {
+              if (typeof ap2.paramRate === "function") rate2 *= ap2.paramRate(pidx2) || 1;
+              if (typeof ap2.paramBuffRate === "function") rate2 *= ap2.paramBuffRate(pidx2) || 1;
+            } catch (_) {}
+            var delta2 = rate2 > 0 ? Math.round((target2 - cur2) / rate2) : (target2 - cur2);
+            ap2.addParam(pidx2, delta2);
             if (pidx2 === 0 || pidx2 === 1) ap2.recoverAll();
             pendingToast = ap2.name() + " 属性已设为 " + ap2.param(pidx2);
           }
