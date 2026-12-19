@@ -2274,7 +2274,7 @@ mod tests {
     fn marshal_roundtrips_objects_links_and_userdef() {
         // 与 Ruby Marshal 4.8 输出一致的字节流：Array[I"a"(E=true), 1]
         let ruby_stream: &[u8] =
-            b"\x04\x08[\x07I\x06:\x06ET\"\x06ai\x06";
+            b"\x04\x08[\x07I\"\x06a\x06:\x06ETi\x06";
         let parsed = MarshalDoc::parse(ruby_stream).unwrap();
         assert_eq!(parsed.serialize().unwrap(), ruby_stream);
 
