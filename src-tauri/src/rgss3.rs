@@ -638,25 +638,23 @@ impl<'a> MarshalParser<'a> {
                 }
                 Ok(MarshalValue::ObjRef(index as usize))
             }
-            // IVar 包装：不额外占用对象槽位，ivars 合并到被包裹对象上。
+            // IVar 包装（Ruby Marshal 4.8 规范：'I' <inner_obj> <ivar_count> (<sym> <val>)*）
             b'I' => {
-                let ivars = self.ivar_pairs()?;
                 let inner = self.value()?;
-                let id = match &inner {
-                    MarshalValue::ObjRef(id) => *id,
-                    other => {
-                        return Err(format!("Marshal IVar 包装的目标不是对象：{other:?}"));
+                let ivars = self.ivar_pairs()?;
+                match &inner {
+                    MarshalValue::ObjRef(id) => {
+                        let obj = self
+                            .objects
+                            .get_mut(*id)
+                            .ok_or_else(|| format!("Marshal 对象索引越界：{id}"))?;
+                        obj.ivars_mut().extend(ivars);
+                        Ok(inner)
                     }
-                };
-                let obj = self
-                    .objects
-                    .get_mut(id)
-                    .ok_or_else(|| format!("Marshal 对象索引越界：{id}"))?;
-                let existing = std::mem::take(obj.ivars_mut());
-                let mut merged = ivars;
-                merged.extend(existing);
-                *obj.ivars_mut() = merged;
-                Ok(inner)
+                    // Ruby 1.9+ 非 ASCII 符号也可能以 `I:<sym><ivars>` 编码，保留符号本体。
+                    MarshalValue::Symbol(_) => Ok(inner),
+                    other => Err(format!("Marshal IVar 包装的目标不是对象：{other:?}")),
+                }
             }
             // Extended 与 UserClass/Z 的包装本身不占额外槽位：对象索引归属于被包裹对象。
             b'e' => {
@@ -732,13 +730,10 @@ impl<'a> MarshalParser<'a> {
                 if count > 10_000_000 {
                     return Err("Marshal Bignum 长度过大".to_string());
                 }
+                let raw_words = self.reader.take(count.checked_mul(2).ok_or_else(|| "Marshal Bignum 字节数溢出".to_string())?)?;
                 let mut words = Vec::with_capacity(count.min(4096));
-                for _ in 0..count {
-                    let word = self.reader.long()?;
-                    if word < 0 || word > 0xFFFF {
-                        return Err(format!("Marshal Bignum 字非法：{word}"));
-                    }
-                    words.push(word as u16);
+                for chunk in raw_words.chunks_exact(2) {
+                    words.push(u16::from_le_bytes([chunk[0], chunk[1]]));
                 }
                 self.objects[id] = MarshalObj::Bignum {
                     negative: sign == b'-',
@@ -817,7 +812,8 @@ impl<'a> MarshalParser<'a> {
                 };
                 Ok(MarshalValue::ObjRef(id))
             }
-            b'U' => {
+            // Ruby Marshal 4.8: 小写 'u' 为 TYPE_USERDEF（_dump 原始字节，如 RPG Maker Table/Color/Tone）
+            b'u' => {
                 let id = self.alloc();
                 let class = self.symbol_ref()?;
                 let bytes = self.reader.raw_bytes()?;
@@ -828,7 +824,8 @@ impl<'a> MarshalParser<'a> {
                 };
                 Ok(MarshalValue::ObjRef(id))
             }
-            b'u' => {
+            // Ruby Marshal 4.8: 大写 'U' 为 TYPE_USRMARSHAL（marshal_dump 嵌套值）
+            b'U' => {
                 let id = self.alloc();
                 let class = self.symbol_ref()?;
                 let value = self.value()?;
@@ -962,11 +959,10 @@ impl<'a> MarshalWriter<'a> {
         self.write_object_data(obj)
     }
 
-    fn write_ivar_prefix(&mut self, ivars: &[(usize, MarshalValue)]) -> Result<(), String> {
+    fn write_ivar_tail(&mut self, ivars: &[(usize, MarshalValue)]) -> Result<(), String> {
         if ivars.is_empty() {
             return Ok(());
         }
-        self.out.push(b'I');
         self.write_len(ivars.len());
         for (name, value) in ivars {
             self.write_symbol(*name)?;
@@ -978,61 +974,81 @@ impl<'a> MarshalWriter<'a> {
     fn write_object_data(&mut self, obj: &MarshalObj) -> Result<(), String> {
         match obj {
             MarshalObj::Float { text, ivars } => {
-                self.write_ivar_prefix(ivars)?;
+                if !ivars.is_empty() {
+                    self.out.push(b'I');
+                }
                 self.out.push(b'f');
                 self.write_bytes(text);
+                self.write_ivar_tail(ivars)?;
             }
             MarshalObj::Bignum {
                 negative,
                 words,
                 ivars,
             } => {
-                self.write_ivar_prefix(ivars)?;
+                if !ivars.is_empty() {
+                    self.out.push(b'I');
+                }
                 self.out.push(b'l');
                 self.out.push(if *negative { b'-' } else { b'+' });
                 self.write_len(words.len());
                 for word in words {
-                    write_fixnum(&mut self.out, *word as i32);
+                    self.out.extend_from_slice(&word.to_le_bytes());
                 }
+                self.write_ivar_tail(ivars)?;
             }
             MarshalObj::String { bytes, ivars } => {
-                self.write_ivar_prefix(ivars)?;
+                if !ivars.is_empty() {
+                    self.out.push(b'I');
+                }
                 self.out.push(b'"');
                 self.write_bytes(bytes);
+                self.write_ivar_tail(ivars)?;
             }
             MarshalObj::Regexp {
                 bytes,
                 flags,
                 ivars,
             } => {
-                self.write_ivar_prefix(ivars)?;
+                if !ivars.is_empty() {
+                    self.out.push(b'I');
+                }
                 self.out.push(b'/');
                 self.write_bytes(bytes);
                 self.out.push(*flags);
+                self.write_ivar_tail(ivars)?;
             }
             MarshalObj::Array { items, ivars } => {
-                self.write_ivar_prefix(ivars)?;
+                if !ivars.is_empty() {
+                    self.out.push(b'I');
+                }
                 self.out.push(b'[');
                 self.write_len(items.len());
                 for item in items {
                     self.write_value(item)?;
                 }
+                self.write_ivar_tail(ivars)?;
             }
             MarshalObj::Hash { entries, ivars } => {
-                self.write_ivar_prefix(ivars)?;
+                if !ivars.is_empty() {
+                    self.out.push(b'I');
+                }
                 self.out.push(b'{');
                 self.write_len(entries.len());
                 for (key, value) in entries {
                     self.write_value(key)?;
                     self.write_value(value)?;
                 }
+                self.write_ivar_tail(ivars)?;
             }
             MarshalObj::HashDefault {
                 entries,
                 default,
                 ivars,
             } => {
-                self.write_ivar_prefix(ivars)?;
+                if !ivars.is_empty() {
+                    self.out.push(b'I');
+                }
                 self.out.push(b'}');
                 self.write_len(entries.len());
                 for (key, value) in entries {
@@ -1040,6 +1056,7 @@ impl<'a> MarshalWriter<'a> {
                     self.write_value(value)?;
                 }
                 self.write_value(default)?;
+                self.write_ivar_tail(ivars)?;
             }
             MarshalObj::Object { class, ivars } => {
                 self.out.push(b'o');
@@ -1055,7 +1072,9 @@ impl<'a> MarshalWriter<'a> {
                 members,
                 ivars,
             } => {
-                self.write_ivar_prefix(ivars)?;
+                if !ivars.is_empty() {
+                    self.out.push(b'I');
+                }
                 self.out.push(b'S');
                 self.write_symbol(*name)?;
                 self.write_len(members.len());
@@ -1063,63 +1082,85 @@ impl<'a> MarshalWriter<'a> {
                     self.write_symbol(*member_name)?;
                     self.write_value(member_value)?;
                 }
+                self.write_ivar_tail(ivars)?;
             }
             MarshalObj::UserDefined {
                 class,
                 bytes,
                 ivars,
             } => {
-                self.write_ivar_prefix(ivars)?;
-                self.out.push(b'U');
+                if !ivars.is_empty() {
+                    self.out.push(b'I');
+                }
+                self.out.push(b'u');
                 self.write_symbol(*class)?;
                 self.write_bytes(bytes);
+                self.write_ivar_tail(ivars)?;
             }
             MarshalObj::UserMarshal {
                 class,
                 value,
                 ivars,
             } => {
-                self.write_ivar_prefix(ivars)?;
-                self.out.push(b'u');
+                if !ivars.is_empty() {
+                    self.out.push(b'I');
+                }
+                self.out.push(b'U');
                 self.write_symbol(*class)?;
                 self.write_value(value)?;
+                self.write_ivar_tail(ivars)?;
             }
             MarshalObj::UserClass {
                 class,
                 inner,
                 ivars,
             } => {
-                self.write_ivar_prefix(ivars)?;
+                if !ivars.is_empty() {
+                    self.out.push(b'I');
+                }
                 self.out.push(b'C');
                 self.write_symbol(*class)?;
                 self.write_object_data(inner)?;
+                self.write_ivar_tail(ivars)?;
             }
             MarshalObj::Class { name, ivars } => {
-                self.write_ivar_prefix(ivars)?;
+                if !ivars.is_empty() {
+                    self.out.push(b'I');
+                }
                 self.out.push(b'c');
                 self.write_bytes(name);
+                self.write_ivar_tail(ivars)?;
             }
             MarshalObj::Module { name, ivars } => {
-                self.write_ivar_prefix(ivars)?;
+                if !ivars.is_empty() {
+                    self.out.push(b'I');
+                }
                 self.out.push(b'm');
                 self.write_bytes(name);
+                self.write_ivar_tail(ivars)?;
             }
             MarshalObj::ModuleOld { name, ivars } => {
-                self.write_ivar_prefix(ivars)?;
+                if !ivars.is_empty() {
+                    self.out.push(b'I');
+                }
                 self.out.push(b'M');
                 self.write_bytes(name);
+                self.write_ivar_tail(ivars)?;
             }
             MarshalObj::Extended {
                 modules,
                 inner,
                 ivars,
             } => {
-                self.write_ivar_prefix(ivars)?;
+                if !ivars.is_empty() {
+                    self.out.push(b'I');
+                }
                 for module in modules {
                     self.out.push(b'e');
                     self.write_symbol(*module)?;
                 }
                 self.write_object_data(inner)?;
+                self.write_ivar_tail(ivars)?;
             }
         }
         Ok(())
@@ -2382,6 +2423,21 @@ mod tests {
                 .as_deref(),
             Some("英雄")
         );
+
+        // 真实 Ruby 1.9 Marshal.dump("hello") 字节级校验：'I' '"' <len> "hello" <ivar_cnt=1> ':' <len=1> "E" 'T'
+        let ruby_utf8_hello: &[u8] = &[
+            4, 8, b'I', b'"', 10, b'h', b'e', b'l', b'l', b'o', 6, b':', 6, b'E', b'T',
+        ];
+        let parsed_hello = MarshalDoc::parse(ruby_utf8_hello).unwrap();
+        assert_eq!(parsed_hello.string_value(&parsed_hello.root).as_deref(), Some("hello"));
+        assert_eq!(parsed_hello.serialize().unwrap(), ruby_utf8_hello);
+
+        // 真实 Ruby 1.9 TYPE_USERDEF ('u') Table 字节级校验：'u' ':' <len=5> "Table" <len=4> <raw4>
+        let ruby_userdef_table: &[u8] = &[
+            4, 8, b'u', b':', 10, b'T', b'a', b'b', b'l', b'e', 9, 1, 2, 3, 4,
+        ];
+        let parsed_table = MarshalDoc::parse(ruby_userdef_table).unwrap();
+        assert_eq!(parsed_table.serialize().unwrap(), ruby_userdef_table);
     }
 
     fn push_command(doc: &mut MarshalDoc, code: i32, params: Vec<MarshalValue>) -> MarshalValue {
