@@ -339,8 +339,26 @@ pub fn list_games(
         drop(stmt);
         // v0.6.0 v3：有效版本语言汇总一次性查出（避免逐行 N+1）
         let languages = load_all_game_languages(conn)?;
+        let mut repo_roots: std::collections::HashMap<i64, PathBuf> =
+            std::collections::HashMap::new();
         for row in rows.iter_mut() {
             row.version_languages = languages.get(&row.id).cloned().unwrap_or_default();
+            let repo_root = repo_roots
+                .entry(row.repository_id)
+                .or_insert_with(|| {
+                    load_locators(conn, row.repository_id)
+                        .ok()
+                        .and_then(|locs| locator::resolve(&locs))
+                        .map(|(_, p)| PathBuf::from(p))
+                        .unwrap_or_default()
+                })
+                .clone();
+            if !repo_root.as_os_str().is_empty() {
+                let game_root = repo_root.join(&row.relative_path);
+                let (eng, has_tr) = detect_game_engine_and_translation(&game_root);
+                row.game_engine = eng;
+                row.has_translation = has_tr;
+            }
         }
         Ok(rows)
     })
@@ -1949,7 +1967,125 @@ fn map_game_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<GameRow> {
         version_languages: Vec::new(),
         // 索引 28：v0.7.0 所属仓库存储类型（hdd / ssd）
         repo_storage_type: r.get(28)?,
+        game_engine: String::new(),
+        has_translation: false,
     })
+}
+
+fn detect_game_engine_cached(root: &Path) -> String {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(root) {
+            return hit.clone();
+        }
+    }
+
+    let engine = if root.join("js").join("rmmz_core.js").is_file()
+        || root.join("js").join("plugins.js").is_file()
+    {
+        "mz"
+    } else if root.join("www").join("js").join("rpg_core.js").is_file()
+        || root.join("www").join("js").join("plugins.js").is_file()
+    {
+        "mv"
+    } else if root.join("Game.rgss3a").is_file()
+        || root.join("Data").join("System.rvdata2").is_file()
+    {
+        "vxace"
+    } else if root.join("UnityPlayer.dll").is_file() || root.join("GameAssembly.dll").is_file() {
+        "unity"
+    } else {
+        let mut found = "other";
+        if let Ok(rd) = std::fs::read_dir(root) {
+            for entry in rd.flatten().take(48) {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let p = entry.path();
+                if p.is_dir() && name.ends_with("_Data") {
+                    found = "unity";
+                    break;
+                }
+                if p.is_dir() {
+                    if p.join("www").join("js").join("plugins.js").is_file() {
+                        found = "mv";
+                        break;
+                    }
+                    if p.join("js").join("rmmz_core.js").is_file() {
+                        found = "mz";
+                        break;
+                    }
+                    if p.join("Game.rgss3a").is_file() {
+                        found = "vxace";
+                        break;
+                    }
+                    if p.join("UnityPlayer.dll").is_file() {
+                        found = "unity";
+                        break;
+                    }
+                }
+            }
+        }
+        found
+    }
+    .to_string();
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(root.to_path_buf(), engine.clone());
+    }
+    engine
+}
+
+fn has_nonempty_translation_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 65536];
+    let mut carry = Vec::<u8>::new();
+    let needle = b"\"target\":\"";
+    let needle_sp = b"\"target\": \"";
+    let mut scanned = 0usize;
+    while scanned < 4 * 1024 * 1024 {
+        let Ok(n) = file.read(&mut buf) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        scanned += n;
+        let mut window = Vec::with_capacity(carry.len() + n);
+        window.extend_from_slice(&carry);
+        window.extend_from_slice(&buf[..n]);
+
+        for pat in [needle.as_slice(), needle_sp.as_slice()] {
+            let mut pos = 0usize;
+            while pos + pat.len() < window.len() {
+                if let Some(rel) = window[pos..].windows(pat.len()).position(|w| w == pat) {
+                    let after = pos + rel + pat.len();
+                    if after < window.len() && window[after] != b'"' {
+                        return true;
+                    }
+                    pos = after;
+                } else {
+                    break;
+                }
+            }
+        }
+        let keep = 24.min(window.len());
+        carry.clear();
+        carry.extend_from_slice(&window[window.len() - keep..]);
+    }
+    false
+}
+
+fn detect_game_engine_and_translation(root: &Path) -> (String, bool) {
+    let eng = detect_game_engine_cached(root);
+    let tr_file = root.join(".saku").join("translations").join("zh-CN.json");
+    let has_tr = tr_file.is_file() && has_nonempty_translation_file(&tr_file);
+    (eng, has_tr)
 }
 
 /// 从发售日期文本解析年份（v0.5.0 年份筛选用）。
@@ -6210,6 +6346,35 @@ pub fn translation_job_status(
 pub fn translation_stop_job(state: State<'_, AppState>) -> AppResult<()> {
     state.translation.request_stop();
     Ok(())
+}
+
+#[tauri::command]
+pub fn translation_search_entries(
+    state: State<'_, AppState>,
+    game_id: i64,
+    query: String,
+    untranslated_only: bool,
+    limit: Option<usize>,
+) -> AppResult<translation::TranslationSearchResult> {
+    let root = resolve_translation_root(&state.db, game_id)?;
+    translation::search_entries(&state.db, &root, &query, untranslated_only, limit.unwrap_or(80))
+}
+
+#[tauri::command]
+pub fn translation_update_entry(
+    state: State<'_, AppState>,
+    game_id: i64,
+    index: usize,
+    target: String,
+    sync_same_source: bool,
+) -> AppResult<translation::TranslationStatus> {
+    let root = resolve_translation_root(&state.db, game_id)?;
+    translation::update_entry(&state.db, &root, index, target, sync_same_source)
+}
+
+#[tauri::command]
+pub fn cheat_get_config(state: State<'_, AppState>) -> AppResult<cheat::CheatConfig> {
+    cheat::load_config(&state.db)
 }
 
 #[tauri::command]

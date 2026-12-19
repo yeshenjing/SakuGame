@@ -12,6 +12,7 @@ import {
   applyFilter,
   countActiveFilters,
   emptyFilter,
+  engineOptions,
   filterPanelOpen,
   languageOptions,
   resetFilter,
@@ -20,6 +21,7 @@ import {
   yearOptions,
   type AppliedFilter,
   type MetaStatusFilter,
+  type TranslationFilter,
 } from "../homeFilterState";
 import {
   clearSelection,
@@ -81,6 +83,8 @@ function syncDraft() {
   draft.metaStatus = appliedFilter.metaStatus;
   draft.includeLanguages = [...appliedFilter.includeLanguages];
   draft.excludeLanguages = [...appliedFilter.excludeLanguages];
+  draft.includeEngines = [...appliedFilter.includeEngines];
+  draft.translationStatus = appliedFilter.translationStatus;
 }
 
 watch(filterPanelOpen, (open) => {
@@ -134,6 +138,11 @@ function toggleMetaStatus(value: MetaStatusFilter) {
 }
 
 const ages = computed(() => ageOptions(props.games));
+const engineOpts = computed(() => engineOptions(props.games));
+
+function toggleTranslationStatus(value: TranslationFilter) {
+  draft.translationStatus = draft.translationStatus === value ? "all" : value;
+}
 
 const workTypeDropdownOptions = computed<DualFilterOption[]>(() =>
   workTypeOptionGroups(props.games),
@@ -523,6 +532,46 @@ onUnmounted(() => {
             @click="toggleMetaStatus('fetched')"
           >
             已获取
+          </button>
+        </div>
+
+        <span class="filter-bar-divider" aria-hidden="true"></span>
+
+        <div class="filter-inline-group">
+          <span class="filter-inline-label">引擎</span>
+          <button
+            v-for="opt in engineOpts"
+            :key="`engine-${opt.value}`"
+            type="button"
+            class="f-chip"
+            :class="{ on: draft.includeEngines.includes(opt.value) }"
+            :title="opt.label"
+            @click="draft.includeEngines = toggleIn(draft.includeEngines, opt.value)"
+          >
+            {{ opt.label }} {{ opt.count }}
+          </button>
+          <span v-if="engineOpts.length === 0" class="filter-empty-hint">暂无</span>
+        </div>
+
+        <span class="filter-bar-divider" aria-hidden="true"></span>
+
+        <div class="filter-inline-group">
+          <span class="filter-inline-label">翻译</span>
+          <button
+            type="button"
+            class="f-chip"
+            :class="{ on: draft.translationStatus === 'translated' }"
+            @click="toggleTranslationStatus('translated')"
+          >
+            已翻译
+          </button>
+          <button
+            type="button"
+            class="f-chip"
+            :class="{ on: draft.translationStatus === 'untranslated' }"
+            @click="toggleTranslationStatus('untranslated')"
+          >
+            未翻译
           </button>
         </div>
       </div>

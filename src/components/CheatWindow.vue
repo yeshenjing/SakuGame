@@ -4,9 +4,11 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { api, errorText } from "../api";
 import type {
+  CheatConfig,
   LiveCheatActor,
   LiveCheatSnapshot,
   TranslationConfig,
+  TranslationEntryView,
   TranslationJobSnapshot,
   TranslationStatus,
 } from "../types";
@@ -231,6 +233,23 @@ const trBusy = ref(false);
 const trOverwriteMtool = ref(true);
 const trLocalModels = ref<string[]>([]);
 const trTestMsg = ref("");
+const trSubTab = ref<"entries" | "config">("entries");
+const trEntryQuery = ref("");
+const trEntryUntranslatedOnly = ref(false);
+const trEntrySyncSame = ref(true);
+const trEntryRows = ref<TranslationEntryView[]>([]);
+const trEntryTotal = ref(0);
+const trEntryDraft = ref<Record<number, string>>({});
+const trEntryLoading = ref(false);
+
+const cheatCfg = ref<CheatConfig>({
+  auto_open_on_launch: true,
+  ctrl_speedup: true,
+  speed_rate: 3,
+  start_collapsed: false,
+  auto_minimize_main: true,
+  auto_close_cheat_on_exit: false,
+});
 let trJobTimer: number | null = null;
 let trLastHotLoadedCount = 0;
 let trWasRunning = false;
@@ -1066,6 +1085,9 @@ async function loadTranslationState() {
     trStatus.value = st;
     trJob.value = job;
     trLastHotLoadedCount = st.translated;
+    if (st.total > 0) {
+      void searchTrEntries();
+    }
     if (job.running) {
       trWasRunning = true;
       ensureTrJobPolling();
@@ -1268,7 +1290,84 @@ function applyOnlinePreset(url: string, model: string) {
   trConfig.value.online_model = model;
 }
 
+async function loadCheatConfig() {
+  try {
+    cheatCfg.value = await api.cheatGetConfig();
+  } catch {
+    // keep defaults
+  }
+}
+
+async function updateLifecycleFlag(
+  key: "auto_open_on_launch" | "auto_minimize_main" | "auto_close_cheat_on_exit",
+  val: boolean,
+) {
+  cheatCfg.value = { ...cheatCfg.value, [key]: val };
+  try {
+    cheatCfg.value = await api.cheatSaveConfig(cheatCfg.value);
+    showToast("窗口与启动选项已保存");
+  } catch (err) {
+    showToast(errorText(err));
+  }
+}
+
+async function searchTrEntries() {
+  const gid = activeGameId.value;
+  if (!gid) {
+    trEntryRows.value = [];
+    trEntryTotal.value = 0;
+    return;
+  }
+  trEntryLoading.value = true;
+  try {
+    const res = await api.translationSearchEntries(
+      gid,
+      trEntryQuery.value,
+      trEntryUntranslatedOnly.value,
+      80,
+    );
+    trEntryTotal.value = res.total;
+    trEntryRows.value = res.rows;
+    const d: Record<number, string> = {};
+    for (const r of res.rows) d[r.index] = r.target;
+    trEntryDraft.value = d;
+  } catch (err) {
+    showToast(errorText(err));
+  } finally {
+    trEntryLoading.value = false;
+  }
+}
+
+async function saveTrEntry(row: TranslationEntryView) {
+  const gid = activeGameId.value;
+  if (!gid) return;
+  const nextTarget = trEntryDraft.value[row.index] ?? "";
+  try {
+    const st = await api.translationUpdateEntry(
+      gid,
+      row.index,
+      nextTarget,
+      trEntrySyncSame.value,
+    );
+    trStatus.value = st;
+    row.target = nextTarget;
+    if (trEntrySyncSame.value) {
+      for (const r of trEntryRows.value) {
+        if (r.source === row.source) {
+          r.target = nextTarget;
+          trEntryDraft.value[r.index] = nextTarget;
+        }
+      }
+    }
+    reloadGameTranslations(true);
+    showToast("译文已保存至记忆库并热载入游戏");
+  } catch (err) {
+    showToast(errorText(err));
+  }
+}
+
 onMounted(() => {
+  void loadCheatConfig();
   void pollLive();
   pollTimer = window.setInterval(pollLive, 400);
 });
@@ -1677,6 +1776,50 @@ onBeforeUnmount(() => {
             class="mt-input w-tiny"
             @change="setToggle('expRate', parseFloat(expRateInput) || 1)"
           />
+        </div>
+
+        <!-- Row 7.5: 窗口与启动生命周期选项 -->
+        <div class="mt-row mt-row-wrap">
+          <span class="row-label">窗口选项:</span>
+          <label class="mt-chk" title="从 SakuGame 启动 RPG Maker MV/MZ 游戏时自动弹出修改器">
+            <input
+              type="checkbox"
+              :checked="cheatCfg.auto_open_on_launch"
+              @change="
+                updateLifecycleFlag(
+                  'auto_open_on_launch',
+                  ($event.target as HTMLInputElement).checked,
+                )
+              "
+            />
+            开游自动弹出修改器
+          </label>
+          <label class="mt-chk" title="游戏启动运行后自动最小化 SakuGame 主窗，关游后自动恢复">
+            <input
+              type="checkbox"
+              :checked="cheatCfg.auto_minimize_main"
+              @change="
+                updateLifecycleFlag(
+                  'auto_minimize_main',
+                  ($event.target as HTMLInputElement).checked,
+                )
+              "
+            />
+            开游自动最小化主窗(关游恢复)
+          </label>
+          <label class="mt-chk" title="所有游戏退出后自动关闭独立修改器窗口">
+            <input
+              type="checkbox"
+              :checked="cheatCfg.auto_close_cheat_on_exit"
+              @change="
+                updateLifecycleFlag(
+                  'auto_close_cheat_on_exit',
+                  ($event.target as HTMLInputElement).checked,
+                )
+              "
+            />
+            关游自动关闭修改器
+          </label>
         </div>
 
         <!-- Row 8: 字体 & 调试快捷 & 实时坐标 -->
@@ -2570,168 +2713,266 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <div class="tr-card flex-1">
+        <div class="tr-card flex-1 tr-sub-card">
           <div class="mt-row mt-row-wrap">
-            <span class="row-label strong">翻译渠道:</span>
             <button
               type="button"
               class="mt-btn"
-              :class="{ 'btn-active': trConfig.provider === 'free' }"
-              @click="trConfig.provider = 'free'"
+              :class="{ 'btn-active': trSubTab === 'entries' }"
+              @click="
+                trSubTab = 'entries';
+                searchTrEntries();
+              "
             >
-              免费翻译（国内必应直连）
+              词条搜索与手动修译文
             </button>
             <button
               type="button"
               class="mt-btn"
-              :class="{ 'btn-active': trConfig.provider === 'online' }"
-              @click="trConfig.provider = 'online'"
+              :class="{ 'btn-active': trSubTab === 'config' }"
+              @click="trSubTab = 'config'"
             >
-              在线 API
-            </button>
-            <button
-              type="button"
-              class="mt-btn"
-              :class="{ 'btn-active': trConfig.provider === 'local' }"
-              @click="trConfig.provider = 'local'"
-            >
-              本地模型 (Ollama)
+              翻译渠道与模型设置
             </button>
             <span class="row-sep"></span>
-            <label class="mt-chk">
-              <input v-model="trConfig.use_tm" type="checkbox" />
-              跨游戏翻译记忆库
-            </label>
-            <button type="button" class="mt-btn" :disabled="trBusy" @click="saveTrConfig">
-              保存配置
-            </button>
-            <button type="button" class="mt-btn" :disabled="trBusy" @click="testTrChannel">
-              测试通道
-            </button>
-          </div>
-
-          <!-- 免费渠道配置 -->
-          <div v-if="trConfig.provider === 'free'" class="tr-cfg-body">
-            <div class="mt-row mt-row-wrap">
-              <span class="row-label">免费引擎:</span>
-              <select v-model="trConfig.free_engine" class="mt-select w-sel">
-                <option value="auto">自动（国内必应直连优先 + 谷歌热备）</option>
-                <option value="bing">仅必应免费（国内免翻墙满速）</option>
-                <option value="google">仅谷歌免费（需网络可达）</option>
-              </select>
-              <span class="row-label">并发路数:</span>
+            <template v-if="trSubTab === 'entries'">
               <input
-                v-model.number="trConfig.free_concurrency"
-                type="number"
-                min="1"
-                max="12"
-                class="mt-input w-tiny"
-              />
-              <span class="row-label">每批条数:</span>
-              <input
-                v-model.number="trConfig.batch_size"
-                type="number"
-                min="10"
-                max="100"
-                class="mt-input w-tiny"
-              />
-            </div>
-            <div class="muted-note">
-              国内网络实测 6 路并发必应直连约 2,500~3,000 条/秒，几秒即可翻完整部游戏并在翻译中/完成后自动热载入到运行中的游戏里。
-            </div>
-          </div>
-
-          <!-- 在线 API 配置 -->
-          <div v-else-if="trConfig.provider === 'online'" class="tr-cfg-body">
-            <div class="mt-row mt-row-wrap">
-              <span class="row-label">一键预设:</span>
-              <button
-                v-for="p in ONLINE_PRESETS"
-                :key="p.label"
-                type="button"
-                class="mt-btn mini"
-                @click="applyOnlinePreset(p.url, p.model)"
-              >
-                {{ p.label }}
-              </button>
-              <span class="row-label">并发:</span>
-              <input
-                v-model.number="trConfig.online_concurrency"
-                type="number"
-                min="1"
-                max="10"
-                class="mt-input w-tiny"
-              />
-              <span class="row-label">批大小:</span>
-              <input
-                v-model.number="trConfig.batch_size"
-                type="number"
-                min="5"
-                max="100"
-                class="mt-input w-tiny"
-              />
-            </div>
-            <div class="mt-row mt-row-wrap">
-              <span class="row-label">接口地址:</span>
-              <input v-model="trConfig.online_base_url" type="text" class="mt-input flex-1" />
-              <span class="row-label">模型:</span>
-              <input v-model="trConfig.online_model" type="text" class="mt-input w-lock" />
-            </div>
-            <div class="mt-row mt-row-wrap">
-              <span class="row-label">API Key:</span>
-              <input
-                v-model="trConfig.online_api_key"
-                type="password"
-                class="mt-input flex-1"
-                placeholder="sk-..."
-              />
-              <span class="row-label">术语提示:</span>
-              <input
-                v-model="trConfig.custom_prompt"
+                v-model="trEntryQuery"
                 type="text"
                 class="mt-input flex-1"
-                placeholder="可选：角色名/专有名词对照..."
+                placeholder="搜原文 / 译文 / 文件名，回车检索..."
+                @keydown.enter="searchTrEntries"
               />
-            </div>
-          </div>
-
-          <!-- 本地模型配置 -->
-          <div v-else class="tr-cfg-body">
-            <div class="mt-row mt-row-wrap">
-              <span class="row-label">服务地址:</span>
-              <input v-model="trConfig.local_base_url" type="text" class="mt-input flex-1" />
-              <button type="button" class="mt-btn mini" :disabled="trBusy" @click="detectLocalModels">
-                检测模型
-              </button>
-              <span class="row-label">批大小:</span>
-              <input
-                v-model.number="trConfig.batch_size"
-                type="number"
-                min="5"
-                max="60"
-                class="mt-input w-tiny"
-              />
-            </div>
-            <div class="mt-row mt-row-wrap">
-              <span class="row-label">模型名:</span>
-              <input v-model="trConfig.local_model" type="text" class="mt-input w-lock" />
+              <label class="mt-chk">
+                <input
+                  v-model="trEntryUntranslatedOnly"
+                  type="checkbox"
+                  @change="searchTrEntries"
+                />
+                仅未译
+              </label>
+              <label class="mt-chk" title="修改某条译文时同步修正全游戏里相同原文的所有条目">
+                <input v-model="trEntrySyncSame" type="checkbox" />
+                同原文同步
+              </label>
               <button
-                v-for="m in trLocalModels"
-                :key="m"
                 type="button"
                 class="mt-btn mini"
-                :class="{ 'btn-active': trConfig.local_model === m }"
-                @click="trConfig.local_model = m"
+                :disabled="trEntryLoading || !activeGameId"
+                @click="searchTrEntries"
               >
-                {{ m }}
+                搜索
               </button>
-            </div>
-            <div class="muted-note">
-              推荐使用纯文本日译中模型（如 qwen2.5:7b / Sakura-7B），避免使用带 -vl 的视觉模型。
-            </div>
+              <span class="count-hint">命中 {{ trEntryTotal }}</span>
+            </template>
+            <template v-else>
+              <button
+                type="button"
+                class="mt-btn mini"
+                :class="{ 'btn-active': trConfig.provider === 'free' }"
+                @click="trConfig.provider = 'free'"
+              >
+                免费必应直连
+              </button>
+              <button
+                type="button"
+                class="mt-btn mini"
+                :class="{ 'btn-active': trConfig.provider === 'online' }"
+                @click="trConfig.provider = 'online'"
+              >
+                在线 API
+              </button>
+              <button
+                type="button"
+                class="mt-btn mini"
+                :class="{ 'btn-active': trConfig.provider === 'local' }"
+                @click="trConfig.provider = 'local'"
+              >
+                本地 Ollama
+              </button>
+              <label class="mt-chk">
+                <input v-model="trConfig.use_tm" type="checkbox" />
+                跨游戏记忆库
+              </label>
+              <button type="button" class="mt-btn mini" :disabled="trBusy" @click="saveTrConfig">
+                保存配置
+              </button>
+              <button type="button" class="mt-btn mini" :disabled="trBusy" @click="testTrChannel">
+                测试通道
+              </button>
+            </template>
           </div>
 
-          <div v-if="trTestMsg" class="tr-test-out mono">{{ trTestMsg }}</div>
+          <!-- 词条检索与单条修正表 -->
+          <div v-if="trSubTab === 'entries'" class="data-scroll tr-entry-scroll">
+            <table class="mt-table">
+              <thead>
+                <tr>
+                  <th style="width: 112px">来源</th>
+                  <th style="width: 36%">原文</th>
+                  <th>译文（改完回车立即热载入）</th>
+                  <th style="width: 66px">保存</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="row in trEntryRows" :key="row.index">
+                  <td class="mono tr-file-cell" :title="row.file">{{ row.file }}</td>
+                  <td class="tr-src-cell">{{ row.source }}</td>
+                  <td>
+                    <input
+                      v-model="trEntryDraft[row.index]"
+                      type="text"
+                      class="mt-input tr-edit-input"
+                      placeholder="输入修正后的译文..."
+                      @keydown.enter="saveTrEntry(row)"
+                    />
+                  </td>
+                  <td>
+                    <button type="button" class="mt-btn mini btn-active" @click="saveTrEntry(row)">
+                      保存
+                    </button>
+                  </td>
+                </tr>
+                <tr v-if="!trEntryRows.length">
+                  <td colspan="4" class="empty-cell">
+                    {{
+                      !activeGameId
+                        ? "请先从 SakuGame 启动一款 MV/MZ 游戏"
+                        : trTotal === 0
+                          ? "请先点击上方「一键扫描并后台翻译」或「重新扫描文本」"
+                          : "未匹配到词条，试试换个关键词"
+                    }}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- 翻译渠道与模型配置 -->
+          <template v-else>
+            <!-- 免费渠道配置 -->
+            <div v-if="trConfig.provider === 'free'" class="tr-cfg-body">
+              <div class="mt-row mt-row-wrap">
+                <span class="row-label">免费引擎:</span>
+                <select v-model="trConfig.free_engine" class="mt-select w-sel">
+                  <option value="auto">自动（国内必应直连优先 + 谷歌热备）</option>
+                  <option value="bing">仅必应免费（国内免翻墙满速）</option>
+                  <option value="google">仅谷歌免费（需网络可达）</option>
+                </select>
+                <span class="row-label">并发路数:</span>
+                <input
+                  v-model.number="trConfig.free_concurrency"
+                  type="number"
+                  min="1"
+                  max="12"
+                  class="mt-input w-tiny"
+                />
+                <span class="row-label">每批条数:</span>
+                <input
+                  v-model.number="trConfig.batch_size"
+                  type="number"
+                  min="10"
+                  max="100"
+                  class="mt-input w-tiny"
+                />
+              </div>
+              <div class="muted-note">
+                国内网络实测 6 路并发必应直连约 2,500~3,000 条/秒，几秒即可翻完整部游戏并在翻译中/完成后自动热载入到运行中的游戏里。
+              </div>
+            </div>
+
+            <!-- 在线 API 配置 -->
+            <div v-else-if="trConfig.provider === 'online'" class="tr-cfg-body">
+              <div class="mt-row mt-row-wrap">
+                <span class="row-label">一键预设:</span>
+                <button
+                  v-for="p in ONLINE_PRESETS"
+                  :key="p.label"
+                  type="button"
+                  class="mt-btn mini"
+                  @click="applyOnlinePreset(p.url, p.model)"
+                >
+                  {{ p.label }}
+                </button>
+                <span class="row-label">并发:</span>
+                <input
+                  v-model.number="trConfig.online_concurrency"
+                  type="number"
+                  min="1"
+                  max="10"
+                  class="mt-input w-tiny"
+                />
+                <span class="row-label">批大小:</span>
+                <input
+                  v-model.number="trConfig.batch_size"
+                  type="number"
+                  min="5"
+                  max="100"
+                  class="mt-input w-tiny"
+                />
+              </div>
+              <div class="mt-row mt-row-wrap">
+                <span class="row-label">接口地址:</span>
+                <input v-model="trConfig.online_base_url" type="text" class="mt-input flex-1" />
+                <span class="row-label">模型:</span>
+                <input v-model="trConfig.online_model" type="text" class="mt-input w-lock" />
+              </div>
+              <div class="mt-row mt-row-wrap">
+                <span class="row-label">API Key:</span>
+                <input
+                  v-model="trConfig.online_api_key"
+                  type="password"
+                  class="mt-input flex-1"
+                  placeholder="sk-..."
+                />
+                <span class="row-label">术语提示:</span>
+                <input
+                  v-model="trConfig.custom_prompt"
+                  type="text"
+                  class="mt-input flex-1"
+                  placeholder="可选：角色名/专有名词对照..."
+                />
+              </div>
+            </div>
+
+            <!-- 本地模型配置 -->
+            <div v-else class="tr-cfg-body">
+              <div class="mt-row mt-row-wrap">
+                <span class="row-label">服务地址:</span>
+                <input v-model="trConfig.local_base_url" type="text" class="mt-input flex-1" />
+                <button type="button" class="mt-btn mini" :disabled="trBusy" @click="detectLocalModels">
+                  检测模型
+                </button>
+                <span class="row-label">批大小:</span>
+                <input
+                  v-model.number="trConfig.batch_size"
+                  type="number"
+                  min="5"
+                  max="60"
+                  class="mt-input w-tiny"
+                />
+              </div>
+              <div class="mt-row mt-row-wrap">
+                <span class="row-label">模型名:</span>
+                <input v-model="trConfig.local_model" type="text" class="mt-input w-lock" />
+                <button
+                  v-for="m in trLocalModels"
+                  :key="m"
+                  type="button"
+                  class="mt-btn mini"
+                  :class="{ 'btn-active': trConfig.local_model === m }"
+                  @click="trConfig.local_model = m"
+                >
+                  {{ m }}
+                </button>
+              </div>
+              <div class="muted-note">
+                推荐使用纯文本日译中模型（如 qwen2.5:7b / Sakura-7B），避免使用带 -vl 的视觉模型。
+              </div>
+            </div>
+
+            <div v-if="trTestMsg" class="tr-test-out mono">{{ trTestMsg }}</div>
+          </template>
         </div>
       </div>
 
@@ -4134,6 +4375,36 @@ onBeforeUnmount(() => {
   font-size: 11.5px;
   color: var(--fg);
   word-break: break-all;
+}
+
+.tr-sub-card {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.tr-entry-scroll {
+  flex: 1;
+  min-height: 150px;
+}
+
+.tr-file-cell {
+  font-size: 11px;
+  color: var(--fg-muted);
+  max-width: 112px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tr-src-cell {
+  font-size: 12px;
+  word-break: break-word;
+  user-select: text;
+}
+
+.mt-window input.tr-edit-input {
+  width: 100%;
+  height: 22px;
 }
 
 /* ==================== Debug Page ==================== */

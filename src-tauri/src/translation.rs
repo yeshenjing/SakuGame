@@ -206,6 +206,21 @@ fn project_version() -> u32 {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct TranslationEntryView {
+    pub index: usize,
+    pub file: String,
+    pub kind: String,
+    pub source: String,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TranslationSearchResult {
+    pub total: usize,
+    pub rows: Vec<TranslationEntryView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct TranslationStatus {
     pub supported: bool,
     pub engine: String,
@@ -559,6 +574,91 @@ pub fn status(db: &Db, root: &Path) -> AppResult<TranslationStatus> {
     let project = load_project_optional(root, &cfg.target_lang)?;
     let tm_total = tm_count(db, &cfg.target_lang).unwrap_or(0);
     make_status_with_tm(root, &cfg.target_lang, engine.as_ref(), project.as_ref(), tm_total)
+}
+
+pub fn search_entries(
+    db: &Db,
+    root: &Path,
+    query: &str,
+    untranslated_only: bool,
+    limit: usize,
+) -> AppResult<TranslationSearchResult> {
+    let config = load_config(db)?;
+    let path = project_path(root, &config.target_lang)?;
+    if !path.is_file() {
+        return Ok(TranslationSearchResult {
+            total: 0,
+            rows: Vec::new(),
+        });
+    }
+    let text = fs::read_to_string(&path)?;
+    let project: TranslationProject = serde_json::from_str(&text).map_err(|e| {
+        AppError::InvalidInput(format!("翻译工程文件损坏 {}: {e}", path.display()))
+    })?;
+    let q = query.trim().to_lowercase();
+    let cap = limit.clamp(1, 200);
+    let mut total = 0usize;
+    let mut rows = Vec::new();
+    for (idx, e) in project.entries.iter().enumerate() {
+        if untranslated_only && !e.target.trim().is_empty() {
+            continue;
+        }
+        if !q.is_empty() {
+            let matched = e.source.to_lowercase().contains(&q)
+                || e.target.to_lowercase().contains(&q)
+                || e.file.to_lowercase().contains(&q)
+                || idx.to_string() == q;
+            if !matched {
+                continue;
+            }
+        }
+        total += 1;
+        if rows.len() < cap {
+            rows.push(TranslationEntryView {
+                index: idx,
+                file: e.file.clone(),
+                kind: e.kind.clone(),
+                source: e.source.clone(),
+                target: e.target.clone(),
+            });
+        }
+    }
+    Ok(TranslationSearchResult { total, rows })
+}
+
+pub fn update_entry(
+    db: &Db,
+    root: &Path,
+    index: usize,
+    target: String,
+    sync_same_source: bool,
+) -> AppResult<TranslationStatus> {
+    let config = load_config(db)?;
+    let mut project = load_project(root, &config.target_lang)?;
+    if index >= project.entries.len() {
+        return Err(AppError::InvalidInput(format!(
+            "译文条目索引越界：{index}"
+        )));
+    }
+    let orig_source = project.entries[index].source.clone();
+    project.entries[index].target = target.clone();
+    if sync_same_source {
+        for e in project.entries.iter_mut() {
+            if e.source == orig_source {
+                e.target = target.clone();
+            }
+        }
+    }
+    project.updated_at = now();
+    save_project(root, &project)?;
+    if config.use_tm && !target.trim().is_empty() && orig_source.trim() != target.trim() {
+        let _ = tm_store_pairs(
+            db,
+            &config.target_lang,
+            &[(orig_source, target)],
+        );
+    }
+    status(db, root)
 }
 
 fn read_json_file(path: &Path) -> AppResult<(Value, bool)> {
@@ -3288,6 +3388,92 @@ mod tests {
         assert_eq!(hits, 1);
         assert_eq!(project.entries[0].target, "攻击");
         assert_eq!(project.entries[1].target, "");
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn searches_and_updates_entry_with_tm_sync() {
+        let root = temp_root("search");
+        let db = Db::open(&root.join("test.db")).unwrap();
+        let project = TranslationProject {
+            version: PROJECT_VERSION,
+            engine: "mz".into(),
+            target_lang: "zh-CN".into(),
+            data_dir: "data".into(),
+            created_at: "t".into(),
+            updated_at: "t".into(),
+            applied_at: None,
+            entries: vec![
+                TranslationEntry {
+                    file: "Map001.json".into(),
+                    pointer: "/0".into(),
+                    source: "Hello".into(),
+                    target: String::new(),
+                    kind: "dialogue".into(),
+                },
+                TranslationEntry {
+                    file: "Map002.json".into(),
+                    pointer: "/1".into(),
+                    source: "Hello".into(),
+                    target: "旧译".into(),
+                    kind: "dialogue".into(),
+                },
+                TranslationEntry {
+                    file: "System.json".into(),
+                    pointer: "/gameTitle".into(),
+                    source: "Other".into(),
+                    target: "别".into(),
+                    kind: "system".into(),
+                },
+            ],
+        };
+        save_project(&root, &project).unwrap();
+
+        let all = search_entries(&db, &root, "hello", false, 10).unwrap();
+        assert_eq!(all.total, 2);
+        assert_eq!(all.rows.len(), 2);
+        assert_eq!(all.rows[0].index, 0);
+        assert_eq!(all.rows[1].index, 1);
+
+        let pending = search_entries(&db, &root, "hello", true, 10).unwrap();
+        assert_eq!(pending.total, 1);
+        assert_eq!(pending.rows[0].index, 0);
+
+        let by_index = search_entries(&db, &root, "2", false, 10).unwrap();
+        assert_eq!(by_index.total, 1);
+        assert_eq!(by_index.rows[0].index, 2);
+
+        let st = update_entry(&db, &root, 0, "你好".to_string(), true).unwrap();
+        assert_eq!(st.total, 3);
+        assert_eq!(st.translated, 3);
+
+        let reloaded = load_project(&root, "zh-CN").unwrap();
+        assert_eq!(reloaded.entries[0].target, "你好");
+        assert_eq!(reloaded.entries[1].target, "你好");
+        assert_eq!(reloaded.entries[2].target, "别");
+
+        assert_eq!(tm_count(&db, "zh-CN").unwrap(), 1);
+        let mut fresh = TranslationProject {
+            version: PROJECT_VERSION,
+            engine: "mz".into(),
+            target_lang: "zh-CN".into(),
+            data_dir: "data".into(),
+            created_at: "t".into(),
+            updated_at: "t".into(),
+            applied_at: None,
+            entries: vec![TranslationEntry {
+                file: "a".into(),
+                pointer: "/0".into(),
+                source: "Hello".into(),
+                target: String::new(),
+                kind: "dialogue".into(),
+            }],
+        };
+        let hits = tm_lookup_project(&db, &mut fresh).unwrap();
+        assert_eq!(hits, 1);
+        assert_eq!(fresh.entries[0].target, "你好");
+
         drop(db);
         let _ = fs::remove_dir_all(&root);
     }

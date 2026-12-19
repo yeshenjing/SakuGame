@@ -53,6 +53,7 @@ import type {
   TranslationExportResult,
   TranslationImportResult,
   TranslationJobSnapshot,
+  TranslationSearchResult,
   TranslationStatus,
   TransferPreflight,
   TransferProgressEvent,
@@ -415,6 +416,31 @@ export const api = {
   translationJobStatus: (gameId?: number) =>
     invoke<TranslationJobSnapshot>("translation_job_status", { gameId: gameId ?? null }),
   translationStopJob: () => invoke<void>("translation_stop_job"),
+  translationSearchEntries: (
+    gameId: number,
+    query: string,
+    untranslatedOnly: boolean,
+    limit = 80,
+  ) =>
+    invoke<TranslationSearchResult>("translation_search_entries", {
+      gameId,
+      query,
+      untranslatedOnly,
+      limit,
+    }),
+  translationUpdateEntry: (
+    gameId: number,
+    index: number,
+    target: string,
+    syncSameSource: boolean,
+  ) =>
+    invoke<TranslationStatus>("translation_update_entry", {
+      gameId,
+      index,
+      target,
+      syncSameSource,
+    }),
+  cheatGetConfig: () => invoke<CheatConfig>("cheat_get_config"),
   cheatStatus: (gameId: number) => invoke<CheatStatus>("cheat_status", { gameId }),
   cheatInstall: (gameId: number, config: CheatConfig) =>
     invoke<CheatStatus>("cheat_install", { gameId, config }),

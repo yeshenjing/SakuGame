@@ -87,21 +87,30 @@ pub fn run() {
                 let status = ev.play_status.clone();
                 let _ = play_app.emit(play_monitor::EVENT_STATE, ev);
                 if status == play_monitor::STATUS_PLAYING {
-                    if let Some(win) = play_app.get_webview_window("main") {
-                        if !win.is_minimized().unwrap_or(false) {
-                            let _ = win.minimize();
-                            auto_minimized.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let cfg = cheat::load_config(&play_app.state::<state::AppState>().db)
+                        .unwrap_or_default();
+                    if cfg.auto_minimize_main {
+                        if let Some(win) = play_app.get_webview_window("main") {
+                            if !win.is_minimized().unwrap_or(false) {
+                                let _ = win.minimize();
+                                auto_minimized.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
                         }
                     }
                 } else if status == play_monitor::STATUS_IDLE {
-                    let remaining = play_app.state::<state::AppState>().play.active_count();
-                    if remaining == 0
-                        && auto_minimized.swap(false, std::sync::atomic::Ordering::SeqCst)
-                    {
-                        if let Some(win) = play_app.get_webview_window("main") {
-                            let _ = win.unminimize();
-                            let _ = win.show();
-                            let _ = win.set_focus();
+                    let st = play_app.state::<state::AppState>();
+                    let remaining = st.play.active_count();
+                    if remaining == 0 {
+                        if auto_minimized.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                            if let Some(win) = play_app.get_webview_window("main") {
+                                let _ = win.unminimize();
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                            }
+                        }
+                        let cfg = cheat::load_config(&st.db).unwrap_or_default();
+                        if cfg.auto_close_cheat_on_exit {
+                            cheat::close_overlay_window(&play_app);
                         }
                     }
                 }
@@ -241,6 +250,9 @@ pub fn run() {
             commands::translation_start_job,
             commands::translation_job_status,
             commands::translation_stop_job,
+            commands::translation_search_entries,
+            commands::translation_update_entry,
+            commands::cheat_get_config,
             commands::cheat_status,
             commands::cheat_install,
             commands::cheat_uninstall,

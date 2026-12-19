@@ -10746,3 +10746,48 @@ button.gdet-tag-pill:hover {
   align-items: center;
   gap: 10px;
 }
+
+/* ==========================================================================
+   首页卡片封面角标：已译 / 引擎（左下角，避开多选框、版本徽章与快捷操作）
+   ========================================================================== */
+
+.card-cover-tags {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  display: flex;
+  gap: 4px;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.translated-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.2;
+  white-space: nowrap;
+  border-radius: 999px;
+  background: rgba(34, 197, 94, 0.92);
+  color: #04140a;
+  border: 1px solid rgba(134, 239, 172, 0.7);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+}
+
+.engine-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  border-radius: 5px;
+  background: rgba(18, 21, 27, 0.72);
+  color: #dfe6f5;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}

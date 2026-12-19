@@ -421,6 +421,12 @@ pub struct GameRow {
     /// 供详情页 / 主页区分「本地 SSD 原地直玩」与「HDD 缓存池」两套逻辑。
     #[serde(default = "default_storage_type")]
     pub repo_storage_type: String,
+    /// 识别到的游戏引擎类型（`mv` / `mz` / `vxace` / `unity` / `other`）
+    #[serde(default)]
+    pub game_engine: String,
+    /// 是否存在已翻译译文（供主页卡片「已译」徽章与筛选使用）
+    #[serde(default)]
+    pub has_translation: bool,
 }
 
 /// 收藏夹行（v11；一个游戏可同时属于多个收藏夹）

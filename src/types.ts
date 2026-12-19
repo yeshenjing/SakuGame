@@ -107,6 +107,10 @@ export interface GameRow {
   version_languages: string[];
   /** v0.7.0：所属仓库的存储类型（hdd = 缓存池搬运；ssd = 本机原地直玩） */
   repo_storage_type: StorageType;
+  /** 识别到的游戏引擎类型（`mv` / `mz` / `vxace` / `unity` / `other`） */
+  game_engine?: string;
+  /** 是否存在已翻译译文 */
+  has_translation?: boolean;
 }
 
 /** 版本内的可执行文件 */
@@ -1007,11 +1011,26 @@ export interface TranslationExportResult {
   status: TranslationStatus;
 }
 
+export interface TranslationEntryView {
+  index: number;
+  file: string;
+  kind: string;
+  source: string;
+  target: string;
+}
+
+export interface TranslationSearchResult {
+  total: number;
+  rows: TranslationEntryView[];
+}
+
 export interface CheatConfig {
   auto_open_on_launch: boolean;
   ctrl_speedup: boolean;
   speed_rate: number;
   start_collapsed: boolean;
+  auto_minimize_main: boolean;
+  auto_close_cheat_on_exit: boolean;
 }
 
 export interface CheatStatus {

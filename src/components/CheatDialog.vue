@@ -20,6 +20,8 @@ const config = ref<CheatConfig>({
   ctrl_speedup: true,
   speed_rate: 3,
   start_collapsed: false,
+  auto_minimize_main: true,
+  auto_close_cheat_on_exit: false,
 });
 const loading = ref(false);
 const working = ref(false);

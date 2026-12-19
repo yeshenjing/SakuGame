@@ -61,6 +61,44 @@ const DEFAULT_LANGUAGE_ORDER = ["机翻", "AI", "汉化", "官中", "日文", "�
 /** v0.6.0 v3：「元数据状态」筛选（`all` = 未启用） */
 export type MetaStatusFilter = "all" | "unfetched" | "fetched";
 
+/** 首页「翻译状态」筛选（`all` = 不筛选） */
+export type TranslationFilter = "all" | "translated" | "untranslated";
+
+/** 引擎完整名称（筛选选项 / 提示用） */
+export const ENGINE_LABELS: Record<string, string> = {
+  mv: "RPG Maker MV",
+  mz: "RPG Maker MZ",
+  vxace: "RPG Maker VX Ace",
+  unity: "Unity",
+  other: "其他引擎",
+};
+
+/** 引擎简称（卡片角标用） */
+export const ENGINE_SHORT_LABELS: Record<string, string> = {
+  mv: "MV",
+  mz: "MZ",
+  vxace: "VXA",
+  unity: "Unity",
+};
+
+const ENGINE_ORDER = ["mv", "mz", "vxace", "unity", "other"];
+
+/** 引擎筛选选项：按固定顺序统计库内出现过的引擎，仅返回 `count > 0` 的项 */
+export function engineOptions(
+  games: GameRow[],
+): Array<{ value: string; label: string; count: number }> {
+  const counts = new Map<string, number>();
+  for (const game of games) {
+    const value = game.game_engine || "other";
+    counts.set(value, (counts.get(value) ?? 0) + 1);
+  }
+  return ENGINE_ORDER.filter((value) => (counts.get(value) ?? 0) > 0).map((value) => ({
+    value,
+    label: ENGINE_LABELS[value] ?? value,
+    count: counts.get(value) ?? 0,
+  }));
+}
+
 export interface AppliedFilter {
   includeWorkTypes: string[];
   excludeWorkTypes: string[];
@@ -74,6 +112,10 @@ export interface AppliedFilter {
   /** v0.6.0 v3 / v0.9.0：版本语言（`+` 组内 OR / `-` 排除；可含 `UNCONFIGURED_LANGUAGE`） */
   includeLanguages: string[];
   excludeLanguages: string[];
+  /** 引擎（多选 OR）；空数组 = 不筛选 */
+  includeEngines: string[];
+  /** 翻译状态（单选；`all` 表示不筛选） */
+  translationStatus: TranslationFilter;
 }
 
 export function emptyFilter(): AppliedFilter {
@@ -88,6 +130,8 @@ export function emptyFilter(): AppliedFilter {
     metaStatus: "all",
     includeLanguages: [],
     excludeLanguages: [],
+    includeEngines: [],
+    translationStatus: "all",
   };
 }
 
@@ -106,6 +150,8 @@ export function applyFilter(next: AppliedFilter) {
   appliedFilter.metaStatus = next.metaStatus;
   appliedFilter.includeLanguages = [...next.includeLanguages];
   appliedFilter.excludeLanguages = [...next.excludeLanguages];
+  appliedFilter.includeEngines = [...next.includeEngines];
+  appliedFilter.translationStatus = next.translationStatus;
 }
 
 /** 清空首级筛选（不影响搜索词与仓库范围） */
@@ -125,7 +171,9 @@ export function countActiveFilters(f: AppliedFilter = appliedFilter): number {
     f.excludeTags.length +
     (f.metaStatus !== "all" ? 1 : 0) +
     f.includeLanguages.length +
-    f.excludeLanguages.length
+    f.excludeLanguages.length +
+    f.includeEngines.length +
+    (f.translationStatus !== "all" ? 1 : 0)
   );
 }
 
@@ -323,6 +371,13 @@ export function matchesPrimaryFilter(game: GameRow, f: AppliedFilter = appliedFi
     if (f.includeLanguages.length > 0 && !f.includeLanguages.some(matchLang)) return false;
     if (f.excludeLanguages.length > 0 && f.excludeLanguages.some(matchLang)) return false;
   }
+  // 引擎（组内 OR；`other` 兜底）
+  if (f.includeEngines.length > 0 && !f.includeEngines.includes(game.game_engine || "other")) {
+    return false;
+  }
+  // 翻译状态（单选）
+  if (f.translationStatus === "translated" && !game.has_translation) return false;
+  if (f.translationStatus === "untranslated" && game.has_translation) return false;
   return true;
 }
 

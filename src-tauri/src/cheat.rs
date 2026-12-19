@@ -35,6 +35,10 @@ const MIN_H: f64 = 460.0;
 const COMPACT_W: f64 = 196.0;
 const COMPACT_H: f64 = 40.0;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CheatConfig {
@@ -42,6 +46,10 @@ pub struct CheatConfig {
     pub ctrl_speedup: bool,
     pub speed_rate: u32,
     pub start_collapsed: bool,
+    #[serde(default = "default_true")]
+    pub auto_minimize_main: bool,
+    #[serde(default)]
+    pub auto_close_cheat_on_exit: bool,
 }
 
 impl Default for CheatConfig {
@@ -51,6 +59,8 @@ impl Default for CheatConfig {
             ctrl_speedup: true,
             speed_rate: 3,
             start_collapsed: false,
+            auto_minimize_main: true,
+            auto_close_cheat_on_exit: false,
         }
     }
 }
@@ -1085,6 +1095,8 @@ mod tests {
                 ctrl_speedup: true,
                 speed_rate: 5,
                 start_collapsed: false,
+                auto_minimize_main: true,
+                auto_close_cheat_on_exit: false,
             },
         )
         .unwrap();

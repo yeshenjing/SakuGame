@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUpdated, onUnmounted, watch } from "vue";
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { ENGINE_SHORT_LABELS } from "../homeFilterState";
 import type { GameRow } from "../types";
 
 const props = defineProps<{
@@ -115,6 +116,22 @@ function open() {
       </span>
       <span v-if="game.version_count > 1" class="version-badge">{{ game.version_count }} 版本</span>
       <span v-if="missing" class="missing-badge">路径缺失</span>
+      <!-- 封面左下角标签：已译角标 + 引擎短标（避开左上多选框、右上版本徽章与右下快捷操作） -->
+      <div
+        v-if="
+          !missing &&
+          (game.has_translation || (game.game_engine && ENGINE_SHORT_LABELS[game.game_engine]))
+        "
+        class="card-cover-tags"
+      >
+        <span v-if="game.has_translation" class="translated-badge" title="已有译文">已译</span>
+        <span
+          v-if="game.game_engine && ENGINE_SHORT_LABELS[game.game_engine]"
+          class="engine-badge"
+        >
+          {{ ENGINE_SHORT_LABELS[game.game_engine] }}
+        </span>
+      </div>
       <!-- 封面右下角悬停快捷按钮区（多选模式 / 缺失档案隐藏；点击不冒泡到卡片） -->
       <div v-if="!selectable && !missing" class="card-quick-actions">
         <button
