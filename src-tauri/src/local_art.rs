@@ -164,7 +164,7 @@ fn read_image_files(dir: &Path, limit: usize) -> Vec<(PathBuf, String, u64)> {
         if out.len() >= limit {
             break;
         }
-        let path = entry.path();
+        let path = dir.join(entry.file_name());
         let Ok(meta) = entry.metadata() else {
             continue;
         };
@@ -263,8 +263,8 @@ fn collect_base_dirs(game_root: &Path) -> Vec<PathBuf> {
     };
     let mut subdirs: Vec<PathBuf> = Vec::new();
     for entry in rd.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
+        let raw_path = entry.path();
+        if !raw_path.is_dir() {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
@@ -272,7 +272,7 @@ fn collect_base_dirs(game_root: &Path) -> Vec<PathBuf> {
         if SKIP_DIRS.contains(&lower.as_str()) || name.starts_with('.') {
             continue;
         }
-        subdirs.push(path);
+        subdirs.push(game_root.join(entry.file_name()));
         if subdirs.len() >= MAX_SUBDIRS {
             break;
         }
