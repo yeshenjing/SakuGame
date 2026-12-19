@@ -2128,8 +2128,8 @@ mod tests {
                 out.push(byte ^ key_byte);
             }
         }
-        // 目录终止符：偏移 0。
-        out.extend_from_slice(&0u32.to_le_bytes());
+        // 目录终止符：偏移 0（按 RGSSAD v3 规范同样与 dir_key 异或）。
+        out.extend_from_slice(&(0u32 ^ dir_key).to_le_bytes());
         for (index, (_, data)) in files.iter().enumerate() {
             out.extend_from_slice(&decrypt_rgss(entries[index].2, data));
         }
