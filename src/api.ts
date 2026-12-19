@@ -11,6 +11,8 @@ import type {
   BlocklistRow,
   CacheConfig,
   CacheUsage,
+  CheatConfig,
+  CheatStatus,
   CollectionRow,
   DeleteCachePreview,
   DrawRecommendRequest,
@@ -411,6 +413,10 @@ export const api = {
   translationJobStatus: (gameId?: number) =>
     invoke<TranslationJobSnapshot>("translation_job_status", { gameId: gameId ?? null }),
   translationStopJob: () => invoke<void>("translation_stop_job"),
+  cheatStatus: (gameId: number) => invoke<CheatStatus>("cheat_status", { gameId }),
+  cheatInstall: (gameId: number, config: CheatConfig) =>
+    invoke<CheatStatus>("cheat_install", { gameId, config }),
+  cheatUninstall: (gameId: number) => invoke<CheatStatus>("cheat_uninstall", { gameId }),
 };
 
 export function onScanProgress(cb: (p: ScanProgress) => void): Promise<UnlistenFn> {

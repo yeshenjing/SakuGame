@@ -1006,3 +1006,19 @@ export interface TranslationExportResult {
   exported: number;
   status: TranslationStatus;
 }
+
+export interface CheatConfig {
+  ctrl_speedup: boolean;
+  speed_rate: number;
+  start_collapsed: boolean;
+}
+
+export interface CheatStatus {
+  supported: boolean;
+  engine: string;
+  js_dir: string;
+  installed: boolean;
+  has_backup: boolean;
+  plugin_version: string;
+  config: CheatConfig;
+}

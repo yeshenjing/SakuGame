@@ -3,6 +3,7 @@ pub mod alter;
 pub mod anchor;
 pub mod cache;
 pub mod catalog;
+pub mod cheat;
 pub mod commands;
 pub mod db;
 pub mod error;
@@ -218,6 +219,9 @@ pub fn run() {
             commands::translation_start_job,
             commands::translation_job_status,
             commands::translation_stop_job,
+            commands::cheat_status,
+            commands::cheat_install,
+            commands::cheat_uninstall,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

@@ -12,6 +12,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::alter;
 use crate::anchor;
 use crate::cache;
+use crate::cheat;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::locator;
@@ -6189,6 +6190,34 @@ pub fn translation_job_status(
 pub fn translation_stop_job(state: State<'_, AppState>) -> AppResult<()> {
     state.translation.request_stop();
     Ok(())
+}
+
+#[tauri::command]
+pub fn cheat_status(
+    state: State<'_, AppState>,
+    game_id: i64,
+) -> AppResult<cheat::CheatStatus> {
+    let root = resolve_translation_root(&state.db, game_id)?;
+    cheat::status(&state.db, &root)
+}
+
+#[tauri::command]
+pub fn cheat_install(
+    state: State<'_, AppState>,
+    game_id: i64,
+    config: cheat::CheatConfig,
+) -> AppResult<cheat::CheatStatus> {
+    let root = resolve_translation_root(&state.db, game_id)?;
+    cheat::install(&state.db, &root, config)
+}
+
+#[tauri::command]
+pub fn cheat_uninstall(
+    state: State<'_, AppState>,
+    game_id: i64,
+) -> AppResult<cheat::CheatStatus> {
+    let root = resolve_translation_root(&state.db, game_id)?;
+    cheat::uninstall(&state.db, &root)
 }
 
 #[cfg(test)]
