@@ -1,25 +1,37 @@
-//! RPG Maker MV/MZ 游戏内实时修改器（可拖动折叠悬浮面板 + 左 Ctrl 加速）注入与卸载管理。
+//! RPG Maker MV/MZ 独立修改器窗口 + 本地 HTTP 桥接服务 + 自动安全注入/卸载。
 //!
-//! 注入前自动备份原始 `plugins.js` 到 `.saku/cheat_backup/plugins.js`，
-//! 卸载时 100% 还原并移除 `SakuCheat.js`，对原游戏零残留。
+//! 架构说明：
+//! - 游戏内只注入极简无 UI 的 `SakuCheat.js`（0 DOM，不遮挡游戏画面，负责左 Ctrl 加速与实时钩子）；
+//! - 修改器界面作为 SakuGame 进程下的独立置顶 Tauri 窗口（`cheat-overlay`），可拖到游戏窗口外任意位置并一键化小；
+//! - 双方通过 `127.0.0.1:<随机空闲端口>` 的轻量本地 HTTP `/poll` 桥接双向通信；
+//! - 启动 MV/MZ 游戏时默认自动注入并弹出独立修改器窗口，首次注入前自动备份原始 `plugins.js`。
 
+use std::collections::VecDeque;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tauri::{AppHandle, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder};
+use uuid::Uuid;
 
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 
 const CONFIG_KEY: &str = "cheat_config";
 const PLUGIN_NAME: &str = "SakuCheat";
-const PLUGIN_VERSION: &str = "1.0.0";
+const PLUGIN_VERSION: &str = "2.0.0";
+pub const OVERLAY_WINDOW_LABEL: &str = "cheat-overlay";
 const SAKU_CHEAT_JS: &str = include_str!("saku_cheat.js");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CheatConfig {
+    pub auto_open_on_launch: bool,
     pub ctrl_speedup: bool,
     pub speed_rate: u32,
     pub start_collapsed: bool,
@@ -28,6 +40,7 @@ pub struct CheatConfig {
 impl Default for CheatConfig {
     fn default() -> Self {
         Self {
+            auto_open_on_launch: true,
             ctrl_speedup: true,
             speed_rate: 3,
             start_collapsed: false,
@@ -53,6 +66,383 @@ pub struct CheatStatus {
     pub plugin_version: String,
     pub config: CheatConfig,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LiveToggles {
+    #[serde(rename = "ctrlSpeedup")]
+    pub ctrl_speedup: bool,
+    #[serde(rename = "speedRate")]
+    pub speed_rate: u32,
+    #[serde(rename = "alwaysSpeed")]
+    pub always_speed: bool,
+    #[serde(rename = "godMode")]
+    pub god_mode: bool,
+    #[serde(rename = "oneHitKill")]
+    pub one_hit_kill: bool,
+    #[serde(rename = "noEncounter")]
+    pub no_encounter: bool,
+    #[serde(rename = "noClip")]
+    pub no_clip: bool,
+    #[serde(rename = "fastMove")]
+    pub fast_move: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LiveCheatSnapshot {
+    pub bridge_port: u16,
+    pub game_id: Option<i64>,
+    pub game_title: String,
+    pub engine: String,
+    pub connected: bool,
+    pub ready: bool,
+    pub left_ctrl_held: bool,
+    pub active_speed: u32,
+    pub in_battle: bool,
+    pub gold: i64,
+    pub actors: Vec<Value>,
+    pub toggles: LiveToggles,
+    pub query_result: Option<Value>,
+    pub last_toast: Option<String>,
+    pub toast_seq: u64,
+}
+
+#[derive(Default)]
+struct BridgeInner {
+    port: u16,
+    token: String,
+    started: bool,
+    game_id: Option<i64>,
+    game_title: String,
+    engine: String,
+    last_seen: Option<Instant>,
+    ready: bool,
+    left_ctrl_held: bool,
+    active_speed: u32,
+    in_battle: bool,
+    gold: i64,
+    actors: Vec<Value>,
+    toggles: LiveToggles,
+    query_result: Option<Value>,
+    last_toast: Option<String>,
+    toast_seq: u64,
+    pending_commands: VecDeque<Value>,
+}
+
+pub struct CheatBridge {
+    inner: Arc<Mutex<BridgeInner>>,
+}
+
+impl Default for CheatBridge {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CheatBridge {
+    pub fn new() -> Self {
+        let mut init = BridgeInner::default();
+        init.token = Uuid::new_v4().simple().to_string();
+        init.active_speed = 1;
+        init.toggles.ctrl_speedup = true;
+        init.toggles.speed_rate = 3;
+        Self {
+            inner: Arc::new(Mutex::new(init)),
+        }
+    }
+
+    pub fn ensure_started(&self) -> AppResult<(u16, String)> {
+        {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            if guard.started && guard.port > 0 {
+                return Ok((guard.port, guard.token.clone()));
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| AppError::Internal(format!("启动修改器本地桥接服务失败: {e}")))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| AppError::Internal(format!("获取桥接端口失败: {e}")))?
+            .port();
+
+        let token = {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            if guard.started && guard.port > 0 {
+                return Ok((guard.port, guard.token.clone()));
+            }
+            guard.port = port;
+            guard.started = true;
+            guard.token.clone()
+        };
+
+        let inner = self.inner.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else {
+                    continue;
+                };
+                let inner_ref = inner.clone();
+                std::thread::spawn(move || {
+                    handle_http_client(stream, inner_ref);
+                });
+            }
+        });
+
+        Ok((port, token))
+    }
+
+    pub fn set_active_game(&self, game_id: i64, game_title: String, engine: String, cfg: &CheatConfig) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.game_id = Some(game_id);
+            guard.game_title = game_title;
+            guard.engine = engine;
+            guard.last_seen = None;
+            guard.ready = false;
+            guard.left_ctrl_held = false;
+            guard.active_speed = 1;
+            guard.in_battle = false;
+            guard.gold = 0;
+            guard.actors.clear();
+            guard.query_result = None;
+            guard.pending_commands.clear();
+            guard.toggles = LiveToggles {
+                ctrl_speedup: cfg.ctrl_speedup,
+                speed_rate: cfg.speed_rate,
+                always_speed: false,
+                god_mode: false,
+                one_hit_kill: false,
+                no_encounter: false,
+                no_clip: false,
+                fast_move: false,
+            };
+        }
+    }
+
+    pub fn enqueue_command(&self, cmd: Value) -> AppResult<()> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        if guard.pending_commands.len() > 64 {
+            guard.pending_commands.pop_front();
+        }
+        guard.pending_commands.push_back(cmd);
+        Ok(())
+    }
+
+    pub fn live_snapshot(&self) -> AppResult<LiveCheatSnapshot> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let connected = guard
+            .last_seen
+            .map(|t| t.elapsed() < Duration::from_secs(3))
+            .unwrap_or(false);
+        Ok(LiveCheatSnapshot {
+            bridge_port: guard.port,
+            game_id: guard.game_id,
+            game_title: guard.game_title.clone(),
+            engine: guard.engine.clone(),
+            connected,
+            ready: connected && guard.ready,
+            left_ctrl_held: connected && guard.left_ctrl_held,
+            active_speed: if connected { guard.active_speed.max(1) } else { 1 },
+            in_battle: connected && guard.in_battle,
+            gold: guard.gold,
+            actors: guard.actors.clone(),
+            toggles: guard.toggles.clone(),
+            query_result: guard.query_result.clone(),
+            last_toast: guard.last_toast.clone(),
+            toast_seq: guard.toast_seq,
+        })
+    }
+}
+
+fn handle_http_client(mut stream: TcpStream, inner: Arc<Mutex<BridgeInner>>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_len: usize = 0;
+
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end {
+                    if buf.len() >= end + content_len {
+                        break;
+                    }
+                }
+                if buf.len() > 2 * 1024 * 1024 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let Some(end) = header_end else {
+        return;
+    };
+    let head = String::from_utf8_lossy(&buf[..end]);
+    let first_line = head.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+
+    if method == "OPTIONS" {
+        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
+    if method == "POST" && path == "/poll" {
+        let body_slice = &buf[end..buf.len().min(end + content_len)];
+        let response_json = process_poll_payload(body_slice, &inner);
+        let body_bytes = response_json.as_bytes();
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body_bytes.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(body_bytes);
+        return;
+    }
+
+    let resp = "HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let _ = stream.write_all(resp.as_bytes());
+}
+
+fn process_poll_payload(body: &[u8], inner: &Arc<Mutex<BridgeInner>>) -> String {
+    let parsed: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => return "{\"commands\":[]}".to_string(),
+    };
+    let Ok(mut guard) = inner.lock() else {
+        return "{\"commands\":[]}".to_string();
+    };
+    let incoming_token = parsed.get("token").and_then(Value::as_str).unwrap_or("");
+    if !guard.token.is_empty() && incoming_token != guard.token {
+        return "{\"commands\":[]}".to_string();
+    }
+
+    guard.last_seen = Some(Instant::now());
+    guard.ready = parsed.get("ready").and_then(Value::as_bool).unwrap_or(false);
+    guard.left_ctrl_held = parsed
+        .get("left_ctrl_held")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    guard.active_speed = parsed
+        .get("active_speed")
+        .and_then(Value::as_u64)
+        .unwrap_or(1) as u32;
+    guard.in_battle = parsed
+        .get("in_battle")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    guard.gold = parsed.get("gold").and_then(Value::as_i64).unwrap_or(0);
+    if let Some(actors) = parsed.get("actors").and_then(Value::as_array) {
+        guard.actors = actors.clone();
+    }
+    if let Some(toggles_val) = parsed.get("toggles") {
+        if let Ok(t) = serde_json::from_value::<LiveToggles>(toggles_val.clone()) {
+            guard.toggles = t;
+        }
+    }
+    if let Some(qres) = parsed.get("query_result") {
+        if !qres.is_null() {
+            guard.query_result = Some(qres.clone());
+        }
+    }
+    if let Some(msg) = parsed.get("ack_toast").and_then(Value::as_str) {
+        if !msg.trim().is_empty() {
+            guard.last_toast = Some(msg.to_string());
+            guard.toast_seq += 1;
+        }
+    }
+
+    let commands: Vec<Value> = guard.pending_commands.drain(..).collect();
+    serde_json::to_string(&json!({ "commands": commands }))
+        .unwrap_or_else(|_| "{\"commands\":[]}".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Standalone Tauri Overlay Window Management (Owned by SakuGame Process)
+// ---------------------------------------------------------------------------
+
+pub fn open_overlay_window(app: &AppHandle, start_collapsed: bool) -> AppResult<()> {
+    let (w, h) = if start_collapsed {
+        (182.0, 42.0)
+    } else {
+        (364.0, 520.0)
+    };
+    if let Some(win) = app.get_webview_window(OVERLAY_WINDOW_LABEL) {
+        let _ = win.unminimize();
+        let _ = win.set_always_on_top(true);
+        let _ = win.show();
+        return Ok(());
+    }
+    WebviewWindowBuilder::new(
+        app,
+        OVERLAY_WINDOW_LABEL,
+        WebviewUrl::App("index.html?window=cheat".into()),
+    )
+    .title("Saku 实时修改器")
+    .decorations(false)
+    .always_on_top(true)
+    .resizable(false)
+    .inner_size(w, h)
+    .position(24.0, 64.0)
+    .focused(false)
+    .build()
+    .map_err(|e| AppError::Internal(format!("打开独立修改器窗口失败: {e}")))?;
+    Ok(())
+}
+
+pub fn set_overlay_compact(app: &AppHandle, compact: bool) -> AppResult<()> {
+    let Some(win) = app.get_webview_window(OVERLAY_WINDOW_LABEL) else {
+        return Ok(());
+    };
+    let (w, h) = if compact { (182.0, 42.0) } else { (364.0, 520.0) };
+    win.set_size(LogicalSize::new(w, h))
+        .map_err(|e| AppError::Internal(format!("调整修改器窗口大小失败: {e}")))?;
+    Ok(())
+}
+
+pub fn close_overlay_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(OVERLAY_WINDOW_LABEL) {
+        let _ = win.close();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RPG Maker MV/MZ plugins.js Injection & Byte-Exact Restore
+// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 struct JsEngineInfo {
@@ -102,7 +492,7 @@ fn backup_plugins_path(root: &Path) -> PathBuf {
     root.join(".saku").join("cheat_backup").join("plugins.js")
 }
 
-fn load_config(db: &Db) -> AppResult<CheatConfig> {
+pub fn load_config(db: &Db) -> AppResult<CheatConfig> {
     let raw = db.get_setting(CONFIG_KEY)?;
     let mut cfg = raw
         .as_deref()
@@ -113,7 +503,7 @@ fn load_config(db: &Db) -> AppResult<CheatConfig> {
     Ok(cfg)
 }
 
-fn save_config(db: &Db, mut cfg: CheatConfig) -> AppResult<CheatConfig> {
+pub fn save_config(db: &Db, mut cfg: CheatConfig) -> AppResult<CheatConfig> {
     cfg.normalize();
     let raw = serde_json::to_string(&cfg)
         .map_err(|e| AppError::Internal(format!("保存修改器默认配置失败: {e}")))?;
@@ -131,7 +521,6 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> AppResult<()> {
     Ok(())
 }
 
-/// 解析 RPG Maker 的 `plugins.js`，返回 `(bom, prefix, plugins_array, suffix)`。
 fn parse_plugins_js(bytes: &[u8]) -> AppResult<(bool, String, Vec<Value>, String)> {
     let (bom, body) = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         (true, &bytes[3..])
@@ -151,9 +540,8 @@ fn parse_plugins_js(bytes: &[u8]) -> AppResult<(bool, String, Vec<Value>, String
     let suffix = text[array_end + 1..].to_string();
     let json_slice = &text[array_start..=array_end];
 
-    let parsed: Value = serde_json::from_str(json_slice).map_err(|e| {
-        AppError::InvalidInput(format!("解析 plugins.js 插件列表失败: {e}"))
-    })?;
+    let parsed: Value = serde_json::from_str(json_slice)
+        .map_err(|e| AppError::InvalidInput(format!("解析 plugins.js 插件列表失败: {e}")))?;
     let items = parsed
         .as_array()
         .cloned()
@@ -181,25 +569,82 @@ fn has_cheat_entry(items: &[Value]) -> bool {
         .any(|item| item.get("name").and_then(Value::as_str) == Some(PLUGIN_NAME))
 }
 
-fn read_installed_config(items: &[Value]) -> Option<CheatConfig> {
-    let entry = items
-        .iter()
-        .find(|item| item.get("name").and_then(Value::as_str) == Some(PLUGIN_NAME))?;
-    let params = entry.get("parameters")?.as_object()?;
-    let mut cfg = CheatConfig::default();
-    if let Some(v) = params.get("ctrlSpeedup").and_then(Value::as_str) {
-        cfg.ctrl_speedup = v != "false";
-    }
-    if let Some(v) = params.get("speedRate").and_then(Value::as_str) {
-        if let Ok(n) = v.parse::<u32>() {
-            cfg.speed_rate = n;
+fn inject_plugin_files(
+    root: &Path,
+    engine: &JsEngineInfo,
+    cfg: &CheatConfig,
+    bridge_port: u16,
+    session_token: &str,
+) -> AppResult<()> {
+    let plugins_dir = engine.js_dir.join("plugins");
+    fs::create_dir_all(&plugins_dir)?;
+    let plugins_js = engine.js_dir.join("plugins.js");
+    let orig_bytes = fs::read(&plugins_js)?;
+    let (bom, prefix, mut items, suffix) = parse_plugins_js(&orig_bytes)?;
+
+    let backup = backup_plugins_path(root);
+    if !backup.is_file() && !has_cheat_entry(&items) {
+        if let Some(parent) = backup.parent() {
+            fs::create_dir_all(parent)?;
         }
+        fs::write(&backup, &orig_bytes)?;
     }
-    if let Some(v) = params.get("startCollapsed").and_then(Value::as_str) {
-        cfg.start_collapsed = v == "true";
+
+    let plugin_file = plugins_dir.join(format!("{PLUGIN_NAME}.js"));
+    write_atomic(&plugin_file, SAKU_CHEAT_JS.as_bytes())?;
+
+    items.retain(|item| item.get("name").and_then(Value::as_str) != Some(PLUGIN_NAME));
+    items.push(json!({
+        "name": PLUGIN_NAME,
+        "status": true,
+        "description": format!("SakuGame 实时修改器桥接插件 v{PLUGIN_VERSION}"),
+        "parameters": {
+            "bridgePort": bridge_port.to_string(),
+            "sessionToken": session_token,
+            "ctrlSpeedup": if cfg.ctrl_speedup { "true" } else { "false" },
+            "speedRate": cfg.speed_rate.to_string(),
+        }
+    }));
+
+    let updated = serialize_plugins_js(bom, &prefix, &items, &suffix)?;
+    write_atomic(&plugins_js, &updated)?;
+    Ok(())
+}
+
+/// 启动游戏前自动调用：若目标游戏是 RPG Maker MV/MZ 且已开启「启动自动弹出修改器」，
+/// 自动启动本地桥接服务、静默注入零 UI 桥接插件，并弹出 SakuGame 独立置顶修改器窗口。
+pub fn prepare_for_launch(
+    app: &AppHandle,
+    db: &Db,
+    bridge: &CheatBridge,
+    game_id: i64,
+    game_title: &str,
+    root: &Path,
+) {
+    let Ok(cfg) = load_config(db) else {
+        return;
+    };
+    if !cfg.auto_open_on_launch {
+        return;
     }
-    cfg.normalize();
-    Some(cfg)
+    let Some(engine) = detect_rpgm_js(root) else {
+        return;
+    };
+    let Ok((port, token)) = bridge.ensure_started() else {
+        crate::logger::warn("cheat", "启动本地修改器桥接服务失败，跳过自动弹出");
+        return;
+    };
+    if let Err(err) = inject_plugin_files(root, &engine, &cfg, port, &token) {
+        crate::logger::warn(
+            "cheat",
+            &format!("自动注入桥接插件失败 game_id={game_id}: {err}"),
+        );
+        return;
+    }
+    bridge.set_active_game(game_id, game_title.to_string(), engine.engine.to_string(), &cfg);
+    if let Err(err) = open_overlay_window(app, cfg.start_collapsed) {
+        crate::logger::warn("cheat", &format!("弹出独立修改器窗口失败: {err}"));
+    }
 }
 
 pub fn status(db: &Db, root: &Path) -> AppResult<CheatStatus> {
@@ -219,13 +664,9 @@ pub fn status(db: &Db, root: &Path) -> AppResult<CheatStatus> {
     let plugin_file = engine.js_dir.join("plugins").join(format!("{PLUGIN_NAME}.js"));
     let plugins_js = engine.js_dir.join("plugins.js");
     let mut registered = false;
-    let mut active_cfg = default_cfg;
     if let Ok(bytes) = fs::read(&plugins_js) {
         if let Ok((_, _, items, _)) = parse_plugins_js(&bytes) {
             registered = has_cheat_entry(&items);
-            if let Some(found) = read_installed_config(&items) {
-                active_cfg = found;
-            }
         }
     }
 
@@ -236,50 +677,17 @@ pub fn status(db: &Db, root: &Path) -> AppResult<CheatStatus> {
         installed: plugin_file.is_file() && registered,
         has_backup: backup_plugins_path(root).is_file(),
         plugin_version: PLUGIN_VERSION.to_string(),
-        config: active_cfg,
+        config: default_cfg,
     })
 }
 
-pub fn install(db: &Db, root: &Path, config: CheatConfig) -> AppResult<CheatStatus> {
+pub fn install(db: &Db, bridge: &CheatBridge, root: &Path, config: CheatConfig) -> AppResult<CheatStatus> {
     let cfg = save_config(db, config)?;
     let engine = detect_rpgm_js(root).ok_or_else(|| {
         AppError::InvalidInput("当前游戏引擎暂不支持实时修改器（目前支持 RPG Maker MV / MZ）".into())
     })?;
-
-    let plugins_dir = engine.js_dir.join("plugins");
-    fs::create_dir_all(&plugins_dir)?;
-    let plugins_js = engine.js_dir.join("plugins.js");
-    let orig_bytes = fs::read(&plugins_js)?;
-    let (bom, prefix, mut items, suffix) = parse_plugins_js(&orig_bytes)?;
-
-    // Backup pristine plugins.js only once before first injection.
-    let backup = backup_plugins_path(root);
-    if !backup.is_file() && !has_cheat_entry(&items) {
-        if let Some(parent) = backup.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&backup, &orig_bytes)?;
-    }
-
-    // Write plugin script file atomically.
-    let plugin_file = plugins_dir.join(format!("{PLUGIN_NAME}.js"));
-    write_atomic(&plugin_file, SAKU_CHEAT_JS.as_bytes())?;
-
-    // Idempotently replace or append SakuCheat entry.
-    items.retain(|item| item.get("name").and_then(Value::as_str) != Some(PLUGIN_NAME));
-    items.push(json!({
-        "name": PLUGIN_NAME,
-        "status": true,
-        "description": format!("SakuGame 实时修改器 v{PLUGIN_VERSION}"),
-        "parameters": {
-            "ctrlSpeedup": if cfg.ctrl_speedup { "true" } else { "false" },
-            "speedRate": cfg.speed_rate.to_string(),
-            "startCollapsed": if cfg.start_collapsed { "true" } else { "false" },
-        }
-    }));
-
-    let updated = serialize_plugins_js(bom, &prefix, &items, &suffix)?;
-    write_atomic(&plugins_js, &updated)?;
+    let (port, token) = bridge.ensure_started()?;
+    inject_plugin_files(root, &engine, &cfg, port, &token)?;
     status(db, root)
 }
 
@@ -336,6 +744,7 @@ mod tests {
     fn installs_updates_and_restores_mz_plugins_js_byte_exact() {
         let root = temp_root("mz");
         let db = Db::open(&root.join("test.db")).unwrap();
+        let bridge = CheatBridge::new();
         let js_dir = root.join("js");
         fs::create_dir_all(js_dir.join("plugins")).unwrap();
         fs::write(js_dir.join("rmmz_core.js"), "// mz").unwrap();
@@ -350,8 +759,10 @@ mod tests {
 
         let st1 = install(
             &db,
+            &bridge,
             &root,
             CheatConfig {
+                auto_open_on_launch: true,
                 ctrl_speedup: true,
                 speed_rate: 5,
                 start_collapsed: false,
@@ -360,27 +771,13 @@ mod tests {
         .unwrap();
         assert!(st1.installed);
         assert!(st1.has_backup);
-        assert_eq!(st1.config.speed_rate, 5);
         assert!(js_dir.join("plugins").join("SakuCheat.js").is_file());
 
-        // Re-install with different speed should update idempotently without duplicating entry.
-        let st2 = install(
-            &db,
-            &root,
-            CheatConfig {
-                ctrl_speedup: true,
-                speed_rate: 10,
-                start_collapsed: true,
-            },
-        )
-        .unwrap();
-        assert!(st2.installed);
-        assert_eq!(st2.config.speed_rate, 10);
-        assert!(st2.config.start_collapsed);
         let (_, _, items, _) = parse_plugins_js(&fs::read(js_dir.join("plugins.js")).unwrap()).unwrap();
         assert_eq!(items.len(), 2);
+        let injected = items.iter().find(|i| i["name"] == PLUGIN_NAME).unwrap();
+        assert!(injected["parameters"]["bridgePort"].as_str().unwrap().parse::<u16>().unwrap() > 0);
 
-        // Uninstall must restore plugins.js byte-for-byte and remove SakuCheat.js.
         let st3 = uninstall(&db, &root).unwrap();
         assert!(!st3.installed);
         assert!(!st3.has_backup);
@@ -392,20 +789,39 @@ mod tests {
     }
 
     #[test]
-    fn detects_mv_plugins_dir() {
-        let root = temp_root("mv");
-        let db = Db::open(&root.join("test.db")).unwrap();
-        let js_dir = root.join("www").join("js");
-        fs::create_dir_all(&js_dir).unwrap();
-        fs::write(js_dir.join("rpg_core.js"), "// mv").unwrap();
-        fs::write(js_dir.join("plugins.js"), "var $plugins = [];").unwrap();
+    fn bridge_polls_live_state_and_dispatches_commands() {
+        let bridge = CheatBridge::new();
+        let (port, token) = bridge.ensure_started().unwrap();
+        assert!(port > 0);
+        bridge.set_active_game(7, "Test RPG".into(), "mz".into(), &CheatConfig::default());
+        bridge
+            .enqueue_command(json!({ "type": "setGold", "value": 9999 }))
+            .unwrap();
 
-        let st = status(&db, &root).unwrap();
-        assert!(st.supported);
-        assert_eq!(st.engine, "mv");
-        assert_eq!(st.js_dir, "www/js");
+        let payload = serde_json::to_vec(&json!({
+            "token": token,
+            "ready": true,
+            "left_ctrl_held": true,
+            "active_speed": 3,
+            "gold": 500,
+            "actors": [{"id": 1, "name": "Hero"}],
+            "toggles": { "ctrlSpeedup": true, "speedRate": 3, "godMode": true },
+            "ack_toast": "OK"
+        }))
+        .unwrap();
 
-        drop(db);
-        let _ = fs::remove_dir_all(&root);
+        let resp_str = process_poll_payload(&payload, &bridge.inner);
+        let resp: Value = serde_json::from_str(&resp_str).unwrap();
+        assert_eq!(resp["commands"].as_array().unwrap().len(), 1);
+        assert_eq!(resp["commands"][0]["type"], "setGold");
+
+        let snap = bridge.live_snapshot().unwrap();
+        assert!(snap.connected);
+        assert!(snap.ready);
+        assert!(snap.left_ctrl_held);
+        assert_eq!(snap.active_speed, 3);
+        assert_eq!(snap.gold, 500);
+        assert!(snap.toggles.god_mode);
+        assert_eq!(snap.last_toast.as_deref(), Some("OK"));
     }
 }

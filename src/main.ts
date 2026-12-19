@@ -1,5 +1,6 @@
 import { createApp } from "vue";
 import App from "./App.vue";
+import CheatWindow from "./components/CheatWindow.vue";
 import { api } from "./api";
 import "./styles.css";
 
@@ -15,7 +16,11 @@ function formatUnknownError(err: unknown): string {
   }
 }
 
-const app = createApp(App);
+const isCheatWindow =
+  typeof window !== "undefined" &&
+  new URLSearchParams(window.location.search).get("window") === "cheat";
+
+const app = createApp(isCheatWindow ? CheatWindow : App);
 
 app.config.errorHandler = (err, _instance, info) => {
   api.logFrontendError("ERROR", `vue:${info || "unknown"}`, formatUnknownError(err));

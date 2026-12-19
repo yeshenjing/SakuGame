@@ -3346,15 +3346,29 @@ fn spawn_launch_item(exe_abs: &Path, abs_str: &str) -> AppResult<()> {
 /// - `plugins`：`plugins::resolve_launcher_chain` 求值后按 `env → hook → exe` 串联拉起，
 ///   监控口径（是否计时 / `starting` 超时）由启动链声明决定。
 #[tauri::command]
-pub fn launch_game(state: State<'_, AppState>, game_id: i64) -> AppResult<()> {
-    let res = launch_game_impl(&state, game_id);
+pub fn launch_game(app: AppHandle, state: State<'_, AppState>, game_id: i64) -> AppResult<()> {
+    let res = launch_game_impl(&app, &state, game_id);
     if let Err(e) = &res {
         crate::logger::warn("launch", &format!("启动失败 game_id={game_id}: {e}"));
     }
     res
 }
 
-fn launch_game_impl(state: &State<'_, AppState>, game_id: i64) -> AppResult<()> {
+fn load_game_display_title(db: &Db, game_id: i64) -> String {
+    db.with(|conn| {
+        let title: String = conn
+            .query_row(
+                "SELECT COALESCE(NULLIF(TRIM(display_name), ''), NULLIF(TRIM(relative_path), ''), '游戏') FROM games WHERE id=?1",
+                [game_id],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|_| format!("游戏 #{game_id}"));
+        Ok(title)
+    })
+    .unwrap_or_else(|_| format!("游戏 #{game_id}"))
+}
+
+fn launch_game_impl(app: &AppHandle, state: &State<'_, AppState>, game_id: i64) -> AppResult<()> {
     let db = &state.db;
     let version_id = launch_guard(db, &state.play, game_id)?;
 
@@ -3366,6 +3380,8 @@ fn launch_game_impl(state: &State<'_, AppState>, game_id: i64) -> AppResult<()> 
     if meta.launch_mode == "steam" {
         let appid = resolve_steam_appid(db, &meta)?;
         let version_root = resolve_version_root(db, version_id, &meta)?;
+        let game_title = load_game_display_title(db, game_id);
+        cheat::prepare_for_launch(app, db, &state.cheat, game_id, &game_title, &version_root);
         std::process::Command::new("explorer")
             .arg(format!("steam://rungameid/{appid}"))
             .spawn()
@@ -3396,6 +3412,8 @@ fn launch_game_impl(state: &State<'_, AppState>, game_id: i64) -> AppResult<()> 
             &version_root,
         )?;
         // 直接创建进程（绝不拼 `cmd /C` 命令行字符串）
+        let game_title = load_game_display_title(db, game_id);
+        cheat::prepare_for_launch(app, db, &state.cheat, game_id, &game_title, &version_root);
         std::process::Command::new(&cmd.program)
             .args(&cmd.args)
             .current_dir(&cmd.cwd)
@@ -3452,6 +3470,8 @@ fn launch_game_impl(state: &State<'_, AppState>, game_id: i64) -> AppResult<()> 
         }));
     }
 
+    let game_title = load_game_display_title(db, game_id);
+    cheat::prepare_for_launch(app, db, &state.cheat, game_id, &game_title, &target.version_root);
     spawn_launch_item(&target.exe_abs, &abs_str)?;
     crate::logger::info(
         "launch",
@@ -6208,7 +6228,7 @@ pub fn cheat_install(
     config: cheat::CheatConfig,
 ) -> AppResult<cheat::CheatStatus> {
     let root = resolve_translation_root(&state.db, game_id)?;
-    cheat::install(&state.db, &root, config)
+    cheat::install(&state.db, &state.cheat, &root, config)
 }
 
 #[tauri::command]
@@ -6218,6 +6238,39 @@ pub fn cheat_uninstall(
 ) -> AppResult<cheat::CheatStatus> {
     let root = resolve_translation_root(&state.db, game_id)?;
     cheat::uninstall(&state.db, &root)
+}
+
+#[tauri::command]
+pub fn cheat_save_config(
+    state: State<'_, AppState>,
+    config: cheat::CheatConfig,
+) -> AppResult<cheat::CheatConfig> {
+    cheat::save_config(&state.db, config)
+}
+
+#[tauri::command]
+pub fn cheat_open_window(app: AppHandle, state: State<'_, AppState>) -> AppResult<()> {
+    let cfg = cheat::load_config(&state.db)?;
+    let _ = state.cheat.ensure_started();
+    cheat::open_overlay_window(&app, cfg.start_collapsed)
+}
+
+#[tauri::command]
+pub fn cheat_set_window_compact(app: AppHandle, compact: bool) -> AppResult<()> {
+    cheat::set_overlay_compact(&app, compact)
+}
+
+#[tauri::command]
+pub fn cheat_live_state(state: State<'_, AppState>) -> AppResult<cheat::LiveCheatSnapshot> {
+    state.cheat.live_snapshot()
+}
+
+#[tauri::command]
+pub fn cheat_send_command(
+    state: State<'_, AppState>,
+    command: serde_json::Value,
+) -> AppResult<()> {
+    state.cheat.enqueue_command(command)
 }
 
 #[cfg(test)]

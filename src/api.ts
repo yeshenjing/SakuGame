@@ -14,6 +14,7 @@ import type {
   CheatConfig,
   CheatStatus,
   CollectionRow,
+  LiveCheatSnapshot,
   DeleteCachePreview,
   DrawRecommendRequest,
   DrawRecommendResult,
@@ -417,6 +418,13 @@ export const api = {
   cheatInstall: (gameId: number, config: CheatConfig) =>
     invoke<CheatStatus>("cheat_install", { gameId, config }),
   cheatUninstall: (gameId: number) => invoke<CheatStatus>("cheat_uninstall", { gameId }),
+  cheatSaveConfig: (config: CheatConfig) => invoke<CheatConfig>("cheat_save_config", { config }),
+  cheatOpenWindow: () => invoke<void>("cheat_open_window"),
+  cheatSetWindowCompact: (compact: boolean) =>
+    invoke<void>("cheat_set_window_compact", { compact }),
+  cheatLiveState: () => invoke<LiveCheatSnapshot>("cheat_live_state"),
+  cheatSendCommand: (command: Record<string, unknown>) =>
+    invoke<void>("cheat_send_command", { command }),
 };
 
 export function onScanProgress(cb: (p: ScanProgress) => void): Promise<UnlistenFn> {

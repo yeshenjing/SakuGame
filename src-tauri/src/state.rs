@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
+use crate::cheat::CheatBridge;
 use crate::db::Db;
 use crate::metadata::PendingMetaSession;
 use crate::models::ScanProgress;
@@ -25,6 +26,8 @@ pub struct AppState {
     pub meta_sessions: Arc<Mutex<HashMap<String, PendingMetaSession>>>,
     /// 后台内存常驻翻译任务执行器
     pub translation: Arc<TranslationRunner>,
+    /// 独立修改器窗口的本地 HTTP 桥接状态
+    pub cheat: Arc<CheatBridge>,
 }
 
 impl AppState {
@@ -40,6 +43,7 @@ impl AppState {
             meta_cancel: Arc::new(AtomicBool::new(false)),
             meta_sessions: Arc::new(Mutex::new(HashMap::new())),
             translation: Arc::new(TranslationRunner::new()),
+            cheat: Arc::new(CheatBridge::new()),
         }
     }
 }

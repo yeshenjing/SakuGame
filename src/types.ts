@@ -1008,6 +1008,7 @@ export interface TranslationExportResult {
 }
 
 export interface CheatConfig {
+  auto_open_on_launch: boolean;
   ctrl_speedup: boolean;
   speed_rate: number;
   start_collapsed: boolean;
@@ -1021,4 +1022,52 @@ export interface CheatStatus {
   has_backup: boolean;
   plugin_version: string;
   config: CheatConfig;
+}
+
+export interface LiveCheatToggles {
+  ctrlSpeedup: boolean;
+  speedRate: number;
+  alwaysSpeed: boolean;
+  godMode: boolean;
+  oneHitKill: boolean;
+  noEncounter: boolean;
+  noClip: boolean;
+  fastMove: boolean;
+}
+
+export interface LiveCheatActor {
+  id: number;
+  name: string;
+  in_party: boolean;
+  level: number;
+  max_level: number;
+  hp: number;
+  mhp: number;
+  mp: number;
+  mmp: number;
+  params: number[];
+}
+
+export interface LiveCheatSnapshot {
+  bridge_port: number;
+  game_id: number | null;
+  game_title: string;
+  engine: string;
+  connected: boolean;
+  ready: boolean;
+  left_ctrl_held: boolean;
+  active_speed: number;
+  in_battle: boolean;
+  gold: number;
+  actors: LiveCheatActor[];
+  toggles: LiveCheatToggles;
+  query_result: {
+    req_id: number;
+    kind: "items" | "flags";
+    sub_tab: string;
+    total: number;
+    rows: Array<{ id: number; name: string; count?: number; value?: unknown }>;
+  } | null;
+  last_toast: string | null;
+  toast_seq: number;
 }

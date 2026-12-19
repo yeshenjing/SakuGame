@@ -222,6 +222,11 @@ pub fn run() {
             commands::cheat_status,
             commands::cheat_install,
             commands::cheat_uninstall,
+            commands::cheat_save_config,
+            commands::cheat_open_window,
+            commands::cheat_set_window_compact,
+            commands::cheat_live_state,
+            commands::cheat_send_command,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
@@ -233,6 +238,7 @@ pub fn run() {
                 state.translation.request_stop();
                 state.play.flush_all_on_exit();
             }
+            cheat::close_overlay_window(app_handle);
             logger::info("app", "SakuGame 退出");
         }
     });
