@@ -5,6 +5,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import Sidebar from "./components/Sidebar.vue";
 import TitleBar from "./components/TitleBar.vue";
 import ConfirmDialog from "./components/ConfirmDialog.vue";
+import RuntimePromptDialog from "./components/RuntimePromptDialog.vue";
 import HomeView from "./views/HomeView.vue";
 import CollectionWallView from "./views/CollectionWallView.vue";
 import GameDetailView from "./views/GameDetailView.vue";
@@ -579,6 +580,8 @@ onUnmounted(() => {
 
     <!-- 全局确认对话框（替代 window.confirm） -->
     <ConfirmDialog />
+    <!-- v0.8.0：启动前运行库缺失提示（RTP / 便携部署） -->
+    <RuntimePromptDialog @toast="showToast" />
   </div>
 </template>
 

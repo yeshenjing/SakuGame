@@ -16,12 +16,14 @@ import {
 import { askConfirm } from "../confirm";
 import { FALLBACK_OPTION, normalizeWorkType } from "../homeFilterState";
 import { renderNoteBody, renderNoteHeading } from "../noteMarkdown";
+import { launchGameWithRuntimeCheck } from "../runtimeGuard";
 import { setContainerScrollTop } from "../scrollMemory";
 import ArchiveToHddDialog from "../components/ArchiveToHddDialog.vue";
 import EditArchiveDialog from "../components/EditArchiveDialog.vue";
 import EvictionRecommendDialog from "../components/EvictionRecommendDialog.vue";
 import LaunchConfigDialog from "../components/LaunchConfigDialog.vue";
 import MetadataDialog from "../components/MetadataDialog.vue";
+import TranslationDialog from "../components/TranslationDialog.vue";
 import WritebackDialog from "../components/WritebackDialog.vue";
 import type {
   CollectionRow,
@@ -69,6 +71,14 @@ const busyVersion = ref(0);
 const editOpen = ref(false);
 /** v0.7.0 v2：打开时停留的页签（「调整启动方式」直达插件配置） */
 const editTab = ref<"version" | "plugins">("version");
+
+// v0.8.0：VX Ace 翻译弹窗（顶栏「🌐 翻译」入口）
+const translationOpen = ref(false);
+const isVxAce = computed(() => {
+  const d = detail.value;
+  if (!d) return false;
+  return d.engine_kind === "vxace" || d.game_engine === "vxace";
+});
 
 // v0.6.0 v2：启动项专门小弹窗（已缓存但未配置启动项时取代编辑档案入口）
 const launchOpen = ref(false);
@@ -985,7 +995,8 @@ async function onPrimary(v: GameVersionRow) {
       if (detail.value && detail.value.selected_version_id !== v.id) {
         await enqueueSelectedVersion(detail.value.id, v.id);
       }
-      await api.launchGame(props.gameId);
+      const launched = await launchGameWithRuntimeCheck(props.gameId);
+      if (!launched) return;
       await loadStates();
     } catch (e) {
       emit("toast", errorText(e), true);
@@ -1018,7 +1029,8 @@ async function onPrimary(v: GameVersionRow) {
       if (detail.value && detail.value.selected_version_id !== v.id) {
         await enqueueSelectedVersion(detail.value.id, v.id);
       }
-      await api.launchGame(props.gameId);
+      const launched = await launchGameWithRuntimeCheck(props.gameId);
+      if (!launched) return;
       // 后端已把该版本置为 starting 并推送事件；这里立刻拉一次，避免事件早于渲染
       await loadStates();
     } catch (e) {
@@ -1379,6 +1391,14 @@ onUnmounted(() => {
     <div class="detail-topbar">
       <button class="gdet-back" @click="emit('back')">← 返回</button>
       <div class="detail-topbar-right">
+        <button
+          v-if="isVxAce"
+          class="pill-trans-btn"
+          title="打开 VX Ace 游戏文本翻译"
+          @click="translationOpen = true"
+        >
+          🌐 翻译
+        </button>
         <button
           :disabled="!detail.absolute_path"
           :title="detail.absolute_path || '游戏目录不可达'"
@@ -2004,6 +2024,14 @@ onUnmounted(() => {
   />
 
   <!-- 7. v0.3.0 灯箱 / 详情配图全屏放大预览 -->
+  <TranslationDialog
+    v-if="detail"
+    :open="translationOpen"
+    :game-id="detail.id"
+    @close="translationOpen = false"
+    @toast="(t, err) => emit('toast', t, err)"
+    @changed="load()"
+  />
   <div
     v-if="zoomImage"
     class="meta-mask"

@@ -248,6 +248,8 @@ export interface GameDetail extends GameRow {
   versions: GameVersionRow[];
   absolute_path: string | null;
   metadata?: GameMetadata | null;
+  /** 引擎类型别名（部分后端版本以 engine_kind 下发，与 game_engine 同义） */
+  engine_kind?: string | null;
   /** v0.6.0：按当前激活词表解析且去重后的展示标签（含标准 genre_id） */
   meta_tag_items?: TagItem[];
   /** v0.6.0 v2：「我的随笔」分段内容（独立存 games.user_notes_json，不参与元数据下载与合并） */
@@ -1215,4 +1217,36 @@ export interface LiveCheatSnapshot {
 export interface CheatBackupResult {
   backup_dir: string;
   file_count: number;
+}
+
+// ---- 运行环境体检（RTP / WebView2 / 便携模式） ----
+
+export interface RtpItemStatus {
+  id: string; // "rgss3_vxace"
+  name: string;
+  installed: boolean;
+  installed_path: string | null;
+  installed_scope: string | null; // "hkcu" | "hklm" | null
+  portable_bundled: boolean;
+  portable_path: string;
+  download_url: string;
+}
+
+export interface RuntimeEnvStatus {
+  portable_mode: boolean;
+  runtime_root: string;
+  webview2_installed: boolean;
+  webview2_version: string | null;
+  webview2_setup_bundled: boolean;
+  runtimes: RtpItemStatus[];
+}
+
+export interface LaunchRuntimePreflight {
+  ok: boolean;
+  missing_id: string | null;
+  missing_name: string | null;
+  portable_bundled: boolean;
+  portable_path: string;
+  download_url: string;
+  reason: string;
 }

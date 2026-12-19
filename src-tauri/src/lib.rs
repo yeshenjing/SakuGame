@@ -16,6 +16,8 @@ pub mod models;
 pub mod play_monitor;
 pub mod plugins;
 pub mod recommend;
+pub mod rgss3;
+pub mod runtime_env;
 pub mod scanner;
 pub mod state;
 pub mod store;
@@ -255,6 +257,11 @@ pub fn run() {
             commands::translation_stop_job,
             commands::translation_search_entries,
             commands::translation_update_entry,
+            commands::runtime_env_status,
+            commands::runtime_preflight_game,
+            commands::runtime_register_rtp,
+            commands::runtime_unregister_rtp,
+            commands::runtime_bundle_rtp_to_portable,
             commands::cheat_get_config,
             commands::cheat_status,
             commands::cheat_install,

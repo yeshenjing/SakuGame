@@ -2,6 +2,7 @@
 import { nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { api, errorText } from "../api";
 import { PLAY_STATUS_OPTIONS, playStatusLabel } from "../libraryEnhancements";
+import { launchGameWithRuntimeCheck } from "../runtimeGuard";
 import type { GameRow, PlayProgressStatus, TagItem } from "../types";
 
 const props = defineProps<{
@@ -125,7 +126,8 @@ async function launch() {
   if (!game || launchBusy.value) return;
   launchBusy.value = true;
   try {
-    await api.launchGame(game.id);
+    const launched = await launchGameWithRuntimeCheck(game.id);
+    if (!launched) return;
     emit("toast", `已启动「${game.display_name}」`);
     emit("close");
   } catch (e) {

@@ -110,6 +110,10 @@ const providerLabel = computed(() => {
   if (config.value?.provider === "online") return "在线 API";
   return "本地模型";
 });
+const engineLabel = computed(() => {
+  const eng = status.value?.engine ?? "";
+  return eng === "vxace" ? "VX ACE" : eng.toUpperCase();
+});
 
 function clearPollTimer() {
   if (pollTimer !== null) {
@@ -467,7 +471,7 @@ function close() {
         <div class="meta-dialog-title">
           <span>游戏文本翻译</span>
           <span v-if="status" class="tr-pill" :class="{ off: !status.supported }">
-            {{ status.supported ? status.engine.toUpperCase() : "不支持" }}
+            {{ status.supported ? engineLabel : "不支持" }}
           </span>
         </div>
         <button class="sm" :disabled="busy" @click="close">关闭</button>
@@ -479,7 +483,13 @@ function close() {
 
         <template v-if="status">
           <div v-if="!status.supported" class="tr-warn">
-            当前游戏引擎暂不支持翻译。第一版仅支持 RPG Maker MV / MZ。
+            当前游戏引擎暂不支持翻译。目前支持 RPG Maker MV / MZ / VX Ace。
+          </div>
+          <div v-if="status.engine === 'vxace'" class="tr-vxace">
+            <span class="tr-vxace-badge">VX ACE</span>
+            <span>
+              支持直接读取加密包 <code>Game.rgss3a</code>（不修改原加密包），应用译文时会自动备份原散装数据并补齐中文字体兜底，随时可一键无痕还原。
+            </span>
           </div>
 
           <section class="tr-box">
@@ -658,7 +668,7 @@ function close() {
           </p>
           <div class="tr-row">
             <label>翻译记忆库</label>
-            <label class="tr-check" title="自动复用之前翻译过的通用词条与对话，多款 MV/MZ 游戏越翻越快">
+            <label class="tr-check" title="自动复用之前翻译过的通用词条与对话，多款 MV/MZ/VX Ace 游戏越翻越快">
               <input v-model="config.use_tm" type="checkbox" :disabled="busy" />
               启用跨游戏翻译记忆复用（当前已缓存 {{ status?.tm_total ?? 0 }} 条）
             </label>
@@ -731,6 +741,38 @@ function close() {
   color: #e6a23c;
   background: rgba(230, 162, 60, 0.08);
   font-size: 13px;
+}
+.tr-vxace {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border: 1px solid rgba(76, 175, 125, 0.35);
+  border-radius: 8px;
+  color: var(--text-dim);
+  background: rgba(76, 175, 125, 0.08);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.tr-vxace-badge {
+  flex: none;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: rgba(76, 175, 125, 0.16);
+  color: var(--ok);
+  border: 1px solid rgba(76, 175, 125, 0.32);
+}
+.tr-vxace code {
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 11px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--bg);
+  border: 1px solid var(--border);
 }
 .tr-box {
   background: var(--bg);

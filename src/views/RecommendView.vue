@@ -8,6 +8,7 @@ import DualStateFilterDropdown, {
   type DualFilterOption,
 } from "../components/DualStateFilterDropdown.vue";
 import EvictionRecommendDialog from "../components/EvictionRecommendDialog.vue";
+import { launchGameWithRuntimeCheck } from "../runtimeGuard";
 import {
   UNCONFIGURED_LANGUAGE,
   UNCONFIGURED_LANGUAGE_LABEL,
@@ -452,7 +453,8 @@ async function onCardAction(item: RecommendCardItem) {
   if (busy.value) return;
   if (isReady(item)) {
     try {
-      await api.launchGame(item.game_id);
+      const launched = await launchGameWithRuntimeCheck(item.game_id);
+      if (!launched) return;
       void api.recordRecommendFeedback(item.game_id, mode.value, "launched").catch(() => {});
       emit("toast", `正在启动《${item.display_name}》`);
     } catch (e) {

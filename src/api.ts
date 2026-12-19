@@ -32,6 +32,7 @@ import type {
   LaunchMode,
   LocalArtCandidate,
   LocalArtProgressEvent,
+  LaunchRuntimePreflight,
   MetadataConflictChoice,
   MetadataDetailSection,
   MetadataFetchOutcome,
@@ -50,6 +51,7 @@ import type {
   RecommendPoolCount,
   RepositoryDeletePreview,
   RepositoryRow,
+  RuntimeEnvStatus,
   ScanProgress,
   ScanSummary,
   SearchHint,
@@ -498,6 +500,23 @@ export const api = {
   quickPasteGameCover: (gameId: number) => invoke<string>("quick_paste_game_cover", { gameId }),
   getSmartViews: () => invoke<SmartView[]>("get_smart_views"),
   saveSmartViews: (views: SmartView[]) => invoke<SmartView[]>("save_smart_views", { views }),
+
+  // ---- 运行环境体检（RTP / WebView2 / 便携模式） ----
+  runtimeEnvStatus: () => invoke<RuntimeEnvStatus>("runtime_env_status"),
+  runtimePreflightGame: (gameId: number) =>
+    invoke<LaunchRuntimePreflight>("runtime_preflight_game", { gameId }),
+  runtimeRegisterRtp: (runtimeId: string, customDir?: string | null) =>
+    invoke<RuntimeEnvStatus>("runtime_register_rtp", {
+      runtimeId,
+      customDir: customDir ?? null,
+    }),
+  runtimeUnregisterRtp: (runtimeId: string) =>
+    invoke<RuntimeEnvStatus>("runtime_unregister_rtp", { runtimeId }),
+  runtimeBundleRtpToPortable: (runtimeId: string, sourceDir?: string | null) =>
+    invoke<RuntimeEnvStatus>("runtime_bundle_rtp_to_portable", {
+      runtimeId,
+      sourceDir: sourceDir ?? null,
+    }),
 };
 
 export function onScanProgress(cb: (p: ScanProgress) => void): Promise<UnlistenFn> {

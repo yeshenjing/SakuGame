@@ -1,4 +1,4 @@
-//! RPG Maker MV/MZ 文本翻译支持。
+//! RPG Maker MV / MZ / VX Ace 文本翻译支持。
 //!
 //! 翻译工程保存在游戏目录的 `.saku/translations/<target_lang>.json`，
 //! 应用翻译前会自动把游戏原始数据备份到 `.saku/backups/<target_lang>/`。
@@ -377,6 +377,12 @@ fn detect_engine(root: &Path) -> Option<EngineInfo> {
             engine: "mv",
             data_dir_rel: "www/data",
             data_dir: mv_data,
+        })
+    } else if crate::rgss3::is_vxace_root(root) {
+        Some(EngineInfo {
+            engine: "vxace",
+            data_dir_rel: "Data",
+            data_dir: root.join("Data"),
         })
     } else {
         None
@@ -1036,7 +1042,26 @@ fn dedup_entries(entries: Vec<TranslationEntry>) -> Vec<TranslationEntry> {
     out
 }
 
-fn extract_entries(engine: &EngineInfo, backup: &Path) -> AppResult<Vec<TranslationEntry>> {
+fn extract_entries(
+    root: &Path,
+    engine: &EngineInfo,
+    backup: &Path,
+) -> AppResult<Vec<TranslationEntry>> {
+    if engine.engine == "vxace" {
+        let vxace_entries =
+            crate::rgss3::extract_vxace_entries(root, backup, is_translatable_text)?;
+        let entries = vxace_entries
+            .into_iter()
+            .map(|entry| TranslationEntry {
+                file: entry.file,
+                pointer: entry.pointer,
+                source: entry.source,
+                target: String::new(),
+                kind: entry.kind,
+            })
+            .collect::<Vec<_>>();
+        return Ok(dedup_entries(entries));
+    }
     let mut files = Vec::new();
     for item in fs::read_dir(&engine.data_dir)? {
         let item = item?;
@@ -1068,9 +1093,9 @@ pub fn extract(db: &Db, root: &Path) -> AppResult<TranslationStatus> {
     let cfg = load_config(db)?;
     validate_language(&cfg.target_lang)?;
     let engine = detect_engine(root)
-        .ok_or_else(|| AppError::InvalidInput("暂不支持该游戏引擎的文本翻译（目前支持 RPG Maker MV/MZ）".into()))?;
+        .ok_or_else(|| AppError::InvalidInput("暂不支持该游戏引擎的文本翻译（目前支持 RPG Maker MV / MZ / VX Ace）".into()))?;
     let backup = backup_dir(root, &cfg.target_lang)?;
-    let mut entries = extract_entries(&engine, &backup)?;
+    let mut entries = extract_entries(root, &engine, &backup)?;
     if entries.is_empty() {
         return Err(AppError::InvalidInput(
             "没有找到可翻译文本；游戏可能使用了加密数据。".into(),
@@ -1112,7 +1137,7 @@ pub fn apply(db: &Db, root: &Path) -> AppResult<TranslationStatus> {
     let cfg = load_config(db)?;
     validate_language(&cfg.target_lang)?;
     let engine = detect_engine(root)
-        .ok_or_else(|| AppError::InvalidInput("暂不支持该游戏引擎的文本修改（目前支持 RPG Maker MV/MZ）".into()))?;
+        .ok_or_else(|| AppError::InvalidInput("暂不支持该游戏引擎的文本修改（目前支持 RPG Maker MV / MZ / VX Ace）".into()))?;
     let mut project = load_project(root, &cfg.target_lang)?;
     if project.engine != engine.engine {
         return Err(AppError::InvalidInput(
@@ -1136,6 +1161,13 @@ pub fn apply(db: &Db, root: &Path) -> AppResult<TranslationStatus> {
     }
 
     let backup = backup_dir(root, &cfg.target_lang)?;
+    if engine.engine == "vxace" {
+        crate::rgss3::apply_vxace_translations(root, &backup, &grouped)?;
+        project.applied_at = Some(now());
+        project.updated_at = now();
+        save_project(root, &project)?;
+        return make_status(root, &cfg.target_lang, Some(&engine), Some(&project));
+    }
     fs::create_dir_all(&backup)?;
     let mut writes: Vec<(PathBuf, PathBuf, Vec<u8>)> = Vec::new();
     for (file, translations) in grouped {
@@ -1177,9 +1209,16 @@ pub fn restore(db: &Db, root: &Path) -> AppResult<TranslationStatus> {
     let cfg = load_config(db)?;
     validate_language(&cfg.target_lang)?;
     let engine = detect_engine(root)
-        .ok_or_else(|| AppError::InvalidInput("暂不支持该游戏引擎的文本修改（目前支持 RPG Maker MV/MZ）".into()))?;
+        .ok_or_else(|| AppError::InvalidInput("暂不支持该游戏引擎的文本修改（目前支持 RPG Maker MV / MZ / VX Ace）".into()))?;
     let mut project = load_project(root, &cfg.target_lang)?;
     let backup = backup_dir(root, &cfg.target_lang)?;
+    if engine.engine == "vxace" {
+        crate::rgss3::restore_vxace_translations(root, &backup)?;
+        project.applied_at = None;
+        project.updated_at = now();
+        save_project(root, &project)?;
+        return make_status(root, &cfg.target_lang, Some(&engine), Some(&project));
+    }
     if !backup.is_dir() {
         return Err(AppError::InvalidInput("没有可还原的原始数据备份".into()));
     }
@@ -1334,7 +1373,7 @@ pub fn import_mtool(
     }
 
     let engine = detect_engine(root)
-        .ok_or_else(|| AppError::InvalidInput("暂不支持该游戏引擎的文本翻译（目前支持 RPG Maker MV/MZ）".into()))?;
+        .ok_or_else(|| AppError::InvalidInput("暂不支持该游戏引擎的文本翻译（目前支持 RPG Maker MV / MZ / VX Ace）".into()))?;
     if load_project_optional(root, &cfg.target_lang)?.is_none() {
         extract(db, root)?;
     }
@@ -2331,7 +2370,7 @@ pub fn translate_batch(db: &Db, root: &Path) -> AppResult<TranslationBatchResult
     let cfg = load_config(db)?;
     validate_config(&cfg)?;
     let engine = detect_engine(root)
-        .ok_or_else(|| AppError::InvalidInput("暂不支持该游戏引擎的文本翻译（目前支持 RPG Maker MV/MZ）".into()))?;
+        .ok_or_else(|| AppError::InvalidInput("暂不支持该游戏引擎的文本翻译（目前支持 RPG Maker MV / MZ / VX Ace）".into()))?;
     let mut project = load_project(root, &cfg.target_lang)?;
 
     let client = client_for(db, &cfg)?;
@@ -2680,7 +2719,7 @@ impl TranslationRunner {
         let cfg = load_config(&db)?;
         validate_config(&cfg)?;
         let _engine = detect_engine(&root).ok_or_else(|| {
-            AppError::InvalidInput("暂不支持该游戏引擎的文本翻译（目前支持 RPG Maker MV/MZ）".into())
+            AppError::InvalidInput("暂不支持该游戏引擎的文本翻译（目前支持 RPG Maker MV / MZ / VX Ace）".into())
         })?;
         let mut project = load_project(&root, &cfg.target_lang)?;
 
@@ -3097,7 +3136,7 @@ mod tests {
         assert_eq!(engine.engine, "mz");
         assert_eq!(engine.data_dir_rel, "data");
         let backup = root.join(".saku").join("backups").join("zh-CN");
-        let entries = extract_entries(&engine, &backup).unwrap();
+        let entries = extract_entries(&root, &engine, &backup).unwrap();
         assert!(entries.iter().any(|entry| {
             entry.file == "System.json" && entry.pointer == "/gameTitle" && entry.source == "Test Game"
         }));

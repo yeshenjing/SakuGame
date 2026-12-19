@@ -3,6 +3,7 @@ import { onMounted, onUnmounted, ref, watch } from "vue";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { api, errorText, formatBytes } from "../api";
 import { classifyTagDimension, playStatusLabel } from "../libraryEnhancements";
+import { launchGameWithRuntimeCheck } from "../runtimeGuard";
 import type { GameRow } from "../types";
 
 const props = defineProps<{
@@ -142,7 +143,8 @@ async function launch(game: GameRow) {
   if (launchingId.value !== null) return;
   launchingId.value = game.id;
   try {
-    await api.launchGame(game.id);
+    const launched = await launchGameWithRuntimeCheck(game.id);
+    if (!launched) return;
     emit("toast", `已启动「${game.display_name}」`);
   } catch (e) {
     emit("toast", `启动失败：${errorText(e)}`, true);

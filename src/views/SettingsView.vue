@@ -18,13 +18,17 @@ import type {
   PluginPythonStatus,
   PluginSettingDef,
   RepositoryRow,
+  RtpItemStatus,
+  RuntimeEnvStatus,
   ScanProgress,
   StorageType,
 } from "../types";
 
 const emit = defineEmits<{ toast: [text: string, error?: boolean]; changed: [] }>();
 
-const tab = ref<"repos" | "general" | "network" | "blocklist" | "plugins" | "about">("repos");
+const tab = ref<
+  "repos" | "general" | "network" | "runtime" | "blocklist" | "plugins" | "about"
+>("repos");
 
 // ---- v0.6.0 v3：常规（界面偏好） ----
 /** 「Markdown 渲染默认开关」：仅作用于新建的随笔段落 */
@@ -53,6 +57,115 @@ async function onMarkdownDefaultChange(e: Event) {
   } finally {
     generalSaving.value = false;
   }
+}
+
+// ---- v0.8.0：运行环境（WebView2 / RTP 便携运行库） ----
+const runtimeEnv = ref<RuntimeEnvStatus | null>(null);
+const runtimeLoading = ref(false);
+const rtpRegBusyId = ref<string | null>(null);
+const rtpBundleBusyId = ref<string | null>(null);
+
+async function loadRuntimeEnv(notifyError = true) {
+  if (runtimeLoading.value) return;
+  runtimeLoading.value = true;
+  try {
+    runtimeEnv.value = await api.runtimeEnvStatus();
+  } catch (e) {
+    if (notifyError) emit("toast", `运行环境体检失败：${errorText(e)}`, true);
+  } finally {
+    runtimeLoading.value = false;
+  }
+}
+
+async function enterRuntimeTab() {
+  tab.value = "runtime";
+  await loadRuntimeEnv();
+}
+
+async function refreshRuntimeEnv() {
+  await loadRuntimeEnv();
+  if (runtimeEnv.value) emit("toast", "运行环境体检已刷新");
+}
+
+async function registerRtp(item: RtpItemStatus, customDir?: string | null) {
+  if (rtpRegBusyId.value) return;
+  rtpRegBusyId.value = item.id;
+  try {
+    runtimeEnv.value = await api.runtimeRegisterRtp(item.id, customDir ?? null);
+    emit("toast", `已登记「${item.name}」`);
+  } catch (e) {
+    emit("toast", `登记失败：${errorText(e)}`, true);
+  } finally {
+    rtpRegBusyId.value = null;
+  }
+}
+
+async function pickAndRegisterRtp(item: RtpItemStatus) {
+  if (rtpRegBusyId.value) return;
+  let picked: string | string[] | null;
+  try {
+    picked = await openDialog({
+      directory: true,
+      multiple: false,
+      title: `选择 ${item.name} 所在目录`,
+    });
+  } catch (e) {
+    emit("toast", `选择目录失败：${errorText(e)}`, true);
+    return;
+  }
+  if (typeof picked !== "string" || !picked) return;
+  await registerRtp(item, picked);
+}
+
+async function bundleRtpToPortable(item: RtpItemStatus) {
+  if (rtpBundleBusyId.value) return;
+  rtpBundleBusyId.value = item.id;
+  try {
+    runtimeEnv.value = await api.runtimeBundleRtpToPortable(item.id);
+    emit("toast", `已将「${item.name}」封装到外接盘`);
+  } catch (e) {
+    emit("toast", `封装失败：${errorText(e)}`, true);
+  } finally {
+    rtpBundleBusyId.value = null;
+  }
+}
+
+async function unregisterRtp(item: RtpItemStatus) {
+  if (rtpRegBusyId.value) return;
+  rtpRegBusyId.value = item.id;
+  try {
+    runtimeEnv.value = await api.runtimeUnregisterRtp(item.id);
+    emit("toast", `已清除「${item.name}」的临时登记`);
+  } catch (e) {
+    emit("toast", `清除登记失败：${errorText(e)}`, true);
+  } finally {
+    rtpRegBusyId.value = null;
+  }
+}
+
+async function openRuntimeRoot() {
+  const root = runtimeEnv.value?.runtime_root;
+  if (!root) return;
+  try {
+    await api.openInExplorer(root, false);
+  } catch (e) {
+    emit("toast", `打开目录失败：${errorText(e)}`, true);
+  }
+}
+
+async function openRtpDownload(item: RtpItemStatus) {
+  if (!item.download_url) return;
+  try {
+    await openUrl(item.download_url);
+  } catch (e) {
+    emit("toast", `打开下载页失败：${errorText(e)}`, true);
+  }
+}
+
+function scopeLabel(scope: string | null): string {
+  if (scope === "hkcu") return "HKCU（当前用户）";
+  if (scope === "hklm") return "HKLM（本机全局）";
+  return scope ?? "";
 }
 
 // ---- v0.3.0：网络与代理配置 ----
@@ -770,6 +883,13 @@ onUnmounted(() => {
       >
         扩展插槽
       </button>
+      <button
+        class="nav-item"
+        :class="{ active: tab === 'runtime' }"
+        @click="enterRuntimeTab"
+      >
+        运行环境
+      </button>
       <button class="nav-item" :class="{ active: tab === 'about' }" @click="tab = 'about'">
         关于
       </button>
@@ -892,6 +1012,173 @@ onUnmounted(() => {
           </button>
         </div>
       </div>
+    </div>
+
+    <div v-else-if="tab === 'runtime'" class="section">
+      <div class="sec-head">
+        <div>
+          <h3 class="sec-title">运行环境</h3>
+          <p class="sec-desc">
+            检查 WebView2 与游戏运行库（RTP）的安装状态；便携模式下可从外接盘一键登记，或把本机已安装的 RTP 封装进外接盘。
+          </p>
+        </div>
+        <div class="sec-actions">
+          <button type="button" class="sm primary" :disabled="runtimeLoading" @click="refreshRuntimeEnv">
+            {{ runtimeLoading ? "体检中..." : "刷新体检" }}
+          </button>
+        </div>
+      </div>
+
+      <div v-if="!runtimeEnv" class="rtp-empty">
+        {{ runtimeLoading ? "正在体检运行环境..." : "尚未获取运行环境信息，点击右上角「刷新体检」重试。" }}
+      </div>
+
+      <template v-else>
+        <div class="env-card" :class="{ warn: !runtimeEnv.webview2_installed }">
+          <div class="env-top">
+            <div class="env-status">
+              <span class="dot" :class="runtimeEnv.webview2_installed ? 'ok' : 'warn'" />
+              <div>
+                <div>
+                  WebView2 Runtime ·
+                  {{
+                    runtimeEnv.webview2_installed
+                      ? `已安装${runtimeEnv.webview2_version ? " · v" + runtimeEnv.webview2_version : ""}`
+                      : "未安装"
+                  }}
+                  <span v-if="runtimeEnv.webview2_setup_bundled" class="rtp-tag">安装包已内置</span>
+                </div>
+                <div class="env-sub">
+                  {{
+                    runtimeEnv.webview2_installed
+                      ? "SakuGame 界面渲染依赖 WebView2 Runtime，当前状态正常"
+                      : "缺少 WebView2 Runtime，界面可能无法正常显示；请先安装系统组件"
+                  }}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="env-card">
+          <div class="env-top">
+            <div class="env-status">
+              <span class="dot ok" />
+              <div>
+                <div>
+                  当前模式：
+                  <b>{{ runtimeEnv.portable_mode ? "便携模式" : "标准模式" }}</b>
+                </div>
+                <div class="env-sub rtp-root-row">
+                  <span>运行库目录：</span>
+                  <code class="rtp-root-path" :title="runtimeEnv.runtime_root">{{ runtimeEnv.runtime_root }}</code>
+                  <button
+                    type="button"
+                    class="sm"
+                    :disabled="!runtimeEnv.runtime_root"
+                    @click="openRuntimeRoot"
+                  >
+                    打开文件夹
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="rtp-list">
+          <div v-for="item in runtimeEnv.runtimes" :key="item.id" class="rtp-card">
+            <div class="rtp-card-head">
+              <div class="rtp-card-title">
+                <span class="rtp-name">{{ item.name }}</span>
+                <span class="rtp-id">{{ item.id }}</span>
+              </div>
+              <span class="rtp-state" :class="item.installed ? 'ok' : 'warn'">
+                {{ item.installed ? "本机已就绪" : "本机未安装" }}
+              </span>
+            </div>
+
+            <div class="rtp-info-grid">
+              <div class="rtp-info-item">
+                <span class="rtp-info-label">本机登记状态</span>
+                <div v-if="item.installed" class="rtp-info-value">
+                  <span class="rtp-ok-text">已就绪</span>
+                  <span v-if="item.installed_scope" class="rtp-tag">
+                    {{ scopeLabel(item.installed_scope) }}
+                  </span>
+                  <div class="rtp-path" :title="item.installed_path ?? ''">
+                    {{ item.installed_path ?? "（未提供路径）" }}
+                  </div>
+                </div>
+                <div v-else class="rtp-info-value rtp-warn-text">未安装</div>
+              </div>
+              <div class="rtp-info-item">
+                <span class="rtp-info-label">外接盘便携包</span>
+                <div v-if="item.portable_bundled" class="rtp-info-value">
+                  <span class="rtp-ok-text">已封装</span>
+                  <div class="rtp-path" :title="item.portable_path">{{ item.portable_path }}</div>
+                </div>
+                <div v-else class="rtp-info-value rtp-muted-text">未封装</div>
+              </div>
+            </div>
+
+            <div class="rtp-actions">
+              <button
+                v-if="item.installed"
+                type="button"
+                class="sm"
+                :disabled="rtpBundleBusyId === item.id"
+                @click="bundleRtpToPortable(item)"
+              >
+                {{
+                  rtpBundleBusyId === item.id
+                    ? "封装中…"
+                    : item.portable_bundled
+                      ? "更新外接盘封装"
+                      : "封装本机 RTP 到外接盘"
+                }}
+              </button>
+              <button
+                v-if="item.portable_bundled"
+                type="button"
+                class="sm primary"
+                :disabled="rtpRegBusyId === item.id"
+                @click="registerRtp(item)"
+              >
+                {{ rtpRegBusyId === item.id ? "登记中…" : "一键登记外接盘 RTP 到当前电脑" }}
+              </button>
+              <button
+                type="button"
+                class="sm"
+                :disabled="rtpRegBusyId === item.id"
+                @click="pickAndRegisterRtp(item)"
+              >
+                手动指定 RTP 目录登记
+              </button>
+              <button
+                v-if="item.installed_scope === 'hkcu'"
+                type="button"
+                class="sm"
+                :disabled="rtpRegBusyId === item.id"
+                @click="unregisterRtp(item)"
+              >
+                清除当前电脑临时登记
+              </button>
+              <button
+                type="button"
+                class="sm ghost"
+                :disabled="!item.download_url"
+                @click="openRtpDownload(item)"
+              >
+                官方下载页
+              </button>
+            </div>
+          </div>
+          <div v-if="runtimeEnv.runtimes.length === 0" class="rtp-empty">
+            当前没有需要检查的运行库组件。
+          </div>
+        </div>
+      </template>
     </div>
 
     <div v-else-if="tab === 'repos'">
@@ -1519,5 +1806,157 @@ onUnmounted(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* v0.8.0：运行环境页 */
+.rtp-empty {
+  margin: 12px 0;
+  padding: 18px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  color: var(--text-faint);
+  font-size: 13px;
+  text-align: center;
+}
+.rtp-tag {
+  display: inline-block;
+  margin-left: 6px;
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(76, 175, 125, 0.14);
+  color: var(--ok);
+  border: 1px solid rgba(76, 175, 125, 0.3);
+  vertical-align: middle;
+}
+.rtp-root-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+.rtp-root-path {
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 11px;
+  color: var(--text-dim);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 2px 6px;
+  max-width: 520px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rtp-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 12px;
+}
+.rtp-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+  padding: 12px 14px;
+}
+.rtp-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.rtp-card-title {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.rtp-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+.rtp-id {
+  font-size: 11px;
+  color: var(--text-faint);
+  font-family: Consolas, "Courier New", monospace;
+}
+.rtp-state {
+  flex: none;
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+}
+.rtp-state.ok {
+  color: var(--ok);
+  background: rgba(76, 175, 125, 0.12);
+  border-color: rgba(76, 175, 125, 0.32);
+}
+.rtp-state.warn {
+  color: #e6a23c;
+  background: rgba(230, 162, 60, 0.12);
+  border-color: rgba(230, 162, 60, 0.35);
+}
+.rtp-info-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.rtp-info-item {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--bg-elev);
+}
+.rtp-info-label {
+  display: block;
+  font-size: 11px;
+  color: var(--text-faint);
+  margin-bottom: 4px;
+}
+.rtp-info-value {
+  font-size: 12px;
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+.rtp-ok-text {
+  color: var(--ok);
+  font-weight: 600;
+}
+.rtp-warn-text {
+  color: #e6a23c;
+}
+.rtp-muted-text {
+  color: var(--text-faint);
+}
+.rtp-path {
+  flex-basis: 100%;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--text-dim);
+  word-break: break-all;
+  line-height: 1.5;
+  font-family: Consolas, "Courier New", monospace;
+}
+.rtp-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+@media (max-width: 640px) {
+  .rtp-info-grid {
+    grid-template-columns: 1fr;
+  }
 }
 </style>

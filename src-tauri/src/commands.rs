@@ -35,6 +35,7 @@ use crate::models::{
 use crate::play_monitor;
 use crate::play_monitor::PlayMonitor;
 use crate::recommend;
+use crate::runtime_env;
 use crate::scanner::{self, ScanConfig, ScanControl};
 use crate::state::{ActiveScan, AppState, ScanSlot};
 use crate::store;
@@ -2058,7 +2059,9 @@ fn detect_game_engine_cached(root: &Path) -> String {
                         found = "mz";
                         break;
                     }
-                    if p.join("Game.rgss3a").is_file() {
+                    if p.join("Game.rgss3a").is_file()
+                        || p.join("Data").join("System.rvdata2").is_file()
+                    {
                         found = "vxace";
                         break;
                     }
@@ -7145,6 +7148,59 @@ pub fn translation_update_entry(
 ) -> AppResult<translation::TranslationStatus> {
     let root = resolve_translation_root(&state.db, game_id)?;
     translation::update_entry(&state.db, &root, index, target, sync_same_source)
+}
+
+#[tauri::command]
+pub fn runtime_env_status() -> AppResult<runtime_env::RuntimeEnvStatus> {
+    Ok(runtime_env::get_env_status())
+}
+
+#[tauri::command]
+pub fn runtime_preflight_game(
+    state: State<'_, AppState>,
+    game_id: i64,
+) -> AppResult<runtime_env::LaunchRuntimePreflight> {
+    let root = match resolve_translation_root(&state.db, game_id) {
+        Ok(root) => root,
+        Err(_) => {
+            // 路径不可达时放行，让后续 launch_game 走原有标准报错，不新增阻断。
+            return Ok(runtime_env::LaunchRuntimePreflight {
+                ok: true,
+                missing_id: None,
+                missing_name: None,
+                portable_bundled: false,
+                portable_path: String::new(),
+                download_url: runtime_env::RTP_DOWNLOAD_URL.to_string(),
+                reason: "游戏路径不可达，跳过运行环境预检".to_string(),
+            });
+        }
+    };
+    Ok(runtime_env::preflight_game_root(&root))
+}
+
+#[tauri::command]
+pub fn runtime_register_rtp(
+    runtime_id: String,
+    custom_dir: Option<String>,
+) -> AppResult<runtime_env::RuntimeEnvStatus> {
+    runtime_env::register_rtp(&runtime_id, custom_dir.as_deref())
+}
+
+#[tauri::command]
+pub fn runtime_unregister_rtp(runtime_id: String) -> AppResult<runtime_env::RuntimeEnvStatus> {
+    runtime_env::unregister_rtp(&runtime_id)
+}
+
+#[tauri::command]
+pub async fn runtime_bundle_rtp_to_portable(
+    runtime_id: String,
+    source_dir: Option<String>,
+) -> AppResult<runtime_env::RuntimeEnvStatus> {
+    tauri::async_runtime::spawn_blocking(move || {
+        runtime_env::bundle_rtp_to_portable(&runtime_id, source_dir.as_deref())
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("打包便携 RTP 失败：{e}")))?
 }
 
 #[tauri::command]
