@@ -127,21 +127,21 @@ static PLUGIN_PACKS: &[PackDef] = &[
     },
     PackDef {
         id: "bepinex6-il2cpp-x64",
-        label: "BepInEx 6.0.0-pre.2 (IL2CPP x64)",
+        label: "BepInEx 6.0.0-be.794 (IL2CPP x64 · 支持 Unity 6)",
         runtime: "il2cpp",
         arch: "x64",
         kind: "bepinex",
         filename: "BepInEx-Unity.IL2CPP-win-x64-6.0.0-pre.2.zip",
-        download_url: "https://github.com/BepInEx/BepInEx/releases/download/v6.0.0-pre.2/BepInEx-Unity.IL2CPP-win-x64-6.0.0-pre.2.zip",
+        download_url: "https://builds.bepinex.dev/projects/bepinex_be/794/BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.794%2B54792c7.zip",
     },
     PackDef {
         id: "bepinex6-il2cpp-x86",
-        label: "BepInEx 6.0.0-pre.2 (IL2CPP x86)",
+        label: "BepInEx 6.0.0-be.794 (IL2CPP x86 · 支持 Unity 6)",
         runtime: "il2cpp",
         arch: "x86",
         kind: "bepinex",
         filename: "BepInEx-Unity.IL2CPP-win-x86-6.0.0-pre.2.zip",
-        download_url: "https://github.com/BepInEx/BepInEx/releases/download/v6.0.0-pre.2/BepInEx-Unity.IL2CPP-win-x86-6.0.0-pre.2.zip",
+        download_url: "https://builds.bepinex.dev/projects/bepinex_be/794/BepInEx-Unity.IL2CPP-win-x86-6.0.0-be.794%2B54792c7.zip",
     },
     PackDef {
         id: "xunity-mono",
@@ -590,6 +590,27 @@ fn count_translation_cache(root: &Path) -> usize {
         .count()
 }
 
+fn has_active_bepinex_loader(game_root: &Path) -> bool {
+    let has_doorstop = find_file_ci(game_root, "winhttp.dll").is_some()
+        || find_file_ci(game_root, "doorstop_config.ini").is_some();
+    if !has_doorstop {
+        return false;
+    }
+    let core_dir = game_root.join("BepInEx").join("core");
+    if !core_dir.is_dir() {
+        return false;
+    }
+    fs::read_dir(&core_dir)
+        .ok()
+        .map(|entries| {
+            entries.flatten().any(|entry| {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                name.starts_with("bepinex") && name.ends_with(".dll")
+            })
+        })
+        .unwrap_or(false)
+}
+
 fn detect_auto_translator(root: &Path, bepinex_dir: &Path) -> bool {
     if bepinex_dir.is_dir() {
         if let Ok(entries) = fs::read_dir(bepinex_dir.join("plugins")) {
@@ -667,7 +688,7 @@ fn inspect_game_with_plugins_dir(
     };
 
     let bepinex_dir = game_root.join("BepInEx");
-    let has_bepinex = bepinex_dir.is_dir();
+    let has_bepinex = has_active_bepinex_loader(&game_root);
     let auto_translator = detect_auto_translator(&game_root, &bepinex_dir);
     let has_reipatcher = game_root.join("ReiPatcher").is_dir()
         || find_file_ci(&game_root, "ReiPatcher.exe").is_some();
@@ -1040,7 +1061,7 @@ fn install_translator_with_plugins_dir(
     }
 
     let existing_manifest = load_manifest(&game_root)?;
-    let incremental_mode = existing_manifest.is_none() && game_root.join("BepInEx").is_dir();
+    let incremental_mode = existing_manifest.is_none() && has_active_bepinex_loader(&game_root);
     let mut manifest = existing_manifest.unwrap_or_default();
     manifest.incremental_mode = incremental_mode;
     manifest.installed_at = chrono::Utc::now().to_rfc3339();
@@ -1203,6 +1224,26 @@ fn uninstall_translator_with_plugins_dir(
                 touched_parents.push(parent.to_path_buf());
             }
         }
+    }
+
+    // 非增量模式（由 SakuGame 完整安装的 BepInEx）顺手清理 BepInEx 运行期生成的日志/缓存/interop，
+    // 防止残留空壳目录导致下次重装误判，同时绝不触碰 Translation 译文目录。
+    if !manifest.incremental_mode {
+        let bep_dir = game_root.join("BepInEx");
+        for file_rel in ["LogOutput.log", "config/BepInEx.cfg"] {
+            let p = bep_dir.join(file_rel);
+            if p.is_file() {
+                let _ = fs::remove_file(&p);
+            }
+        }
+        for dir_rel in ["cache", "interop", "unhollowed", "patchers"] {
+            let p = bep_dir.join(dir_rel);
+            if p.is_dir() {
+                let _ = fs::remove_dir_all(&p);
+            }
+        }
+        touched_parents.push(bep_dir.join("config"));
+        touched_parents.push(bep_dir);
     }
 
     touched_parents.sort_by_key(|path| std::cmp::Reverse(path.components().count()));

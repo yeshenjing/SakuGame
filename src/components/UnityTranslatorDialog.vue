@@ -17,19 +17,28 @@ const emit = defineEmits<{
 }>();
 
 const SOURCE_LANG_OPTIONS = [
-  { value: "auto", label: "自动检测（日/英/韩/俄）" },
-  { value: "ja", label: "日语 (ja)" },
-  { value: "en", label: "英语 (en)" },
+  { value: "ja", label: "日语 (ja · 日文游戏推荐)" },
+  { value: "en", label: "英语 (en · 英文游戏推荐)" },
   { value: "ko", label: "韩语 (ko)" },
   { value: "ru", label: "俄语 (ru)" },
+  { value: "auto", label: "自动检测 (auto)" },
 ];
+
+function guessDefaultSourceLang(title: string, root: string): string {
+  const sample = `${title} ${root}`;
+  if (/[\u3040-\u30ff]|\b(RJ|VJ|BJ)\d{5,}/i.test(sample)) return "ja";
+  if (/[\uac00-\ud7af]/.test(sample)) return "ko";
+  if (/[\u0400-\u04ff]/.test(sample)) return "ru";
+  if (/^[ -~]+$/.test(title.trim()) && /[a-zA-Z]{3,}/.test(title)) return "en";
+  return "ja";
+}
 
 const profile = ref<UnityGameProfile | null>(null);
 const status = ref<UnityPluginsStatus | null>(null);
 const loading = ref(false);
 const errorMsg = ref("");
-const sourceLang = ref("auto");
-const overrideFontZh = ref(true);
+const sourceLang = ref("ja");
+const overrideFontZh = ref(false);
 const keepTranslations = ref(true);
 const configTouched = ref(false);
 const action = ref<"" | "install" | "update" | "uninstall">("");
@@ -122,8 +131,10 @@ async function load() {
     profile.value = p;
     status.value = s;
     if (!configTouched.value) {
-      sourceLang.value = p.source_lang || "auto";
-      overrideFontZh.value = p.override_font_zh ?? true;
+      sourceLang.value = p.installed
+        ? p.source_lang || "ja"
+        : guessDefaultSourceLang(props.gameTitle, p.game_root);
+      overrideFontZh.value = p.installed ? Boolean(p.override_font_zh) : false;
     }
   } catch (e) {
     if (seq !== loadSeq) return;
