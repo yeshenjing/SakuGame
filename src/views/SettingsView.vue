@@ -22,6 +22,8 @@ import type {
   RuntimeEnvStatus,
   ScanProgress,
   StorageType,
+  UnityPluginPackInfo,
+  UnityPluginsStatus,
 } from "../types";
 
 const emit = defineEmits<{ toast: [text: string, error?: boolean]; changed: [] }>();
@@ -79,12 +81,94 @@ async function loadRuntimeEnv(notifyError = true) {
 
 async function enterRuntimeTab() {
   tab.value = "runtime";
-  await loadRuntimeEnv();
+  await Promise.all([loadRuntimeEnv(), loadUnityPlugins()]);
 }
 
 async function refreshRuntimeEnv() {
-  await loadRuntimeEnv();
+  await Promise.all([loadRuntimeEnv(), loadUnityPlugins()]);
   if (runtimeEnv.value) emit("toast", "运行环境体检已刷新");
+}
+
+// ---- Unity 自动汉化插件包 & 本地翻译网关 ----
+const unityPlugins = ref<UnityPluginsStatus | null>(null);
+const unityLoading = ref(false);
+const unityBusy = ref("");
+
+async function loadUnityPlugins(notifyError = true) {
+  if (unityLoading.value) return;
+  unityLoading.value = true;
+  try {
+    unityPlugins.value = await api.unityPluginsStatus();
+  } catch (e) {
+    if (notifyError) {
+      emit("toast", `Unity 插件状态读取失败：${errorText(e)}`, true);
+    }
+  } finally {
+    unityLoading.value = false;
+  }
+}
+
+function unityRuntimeLabel(value: string): string {
+  const low = value.toLowerCase();
+  if (low === "il2cpp") return "IL2CPP";
+  if (low === "mono") return "Mono";
+  return value;
+}
+
+function unityArchLabel(value: string): string {
+  const low = value.toLowerCase();
+  if (low === "x64" || low === "x86") return low;
+  return value;
+}
+
+async function openUnityPluginsDir() {
+  const dir = unityPlugins.value?.plugins_dir;
+  if (!dir) return;
+  try {
+    await api.openInExplorer(dir, false);
+  } catch (e) {
+    emit("toast", `打开插件包目录失败：${errorText(e)}`, true);
+  }
+}
+
+async function downloadUnityPack(pack: UnityPluginPackInfo) {
+  if (unityBusy.value) return;
+  unityBusy.value = `download:${pack.id}`;
+  try {
+    const info = await api.unityDownloadPluginPack(pack.id);
+    emit("toast", `已下载插件包：${info.label || pack.label || pack.id}`);
+    await loadUnityPlugins(false);
+  } catch (e) {
+    emit("toast", `下载失败：${errorText(e)}`, true);
+  } finally {
+    unityBusy.value = "";
+  }
+}
+
+async function importUnityPackZip(pack: UnityPluginPackInfo) {
+  if (unityBusy.value) return;
+  let selected: string | string[] | null;
+  try {
+    selected = await openDialog({
+      multiple: false,
+      title: `导入 ${pack.label || pack.id} 本地 zip`,
+      filters: [{ name: "ZIP", extensions: ["zip"] }],
+    });
+  } catch (e) {
+    emit("toast", `选择 zip 文件失败：${errorText(e)}`, true);
+    return;
+  }
+  if (typeof selected !== "string" || !selected) return;
+  unityBusy.value = `import:${pack.id}`;
+  try {
+    const info = await api.unityImportPluginZip(pack.id, selected);
+    emit("toast", `已导入插件包：${info.label || pack.label || pack.id}`);
+    await loadUnityPlugins(false);
+  } catch (e) {
+    emit("toast", `导入失败：${errorText(e)}`, true);
+  } finally {
+    unityBusy.value = "";
+  }
 }
 
 async function registerRtp(item: RtpItemStatus, customDir?: string | null) {
@@ -1179,6 +1263,101 @@ onUnmounted(() => {
           </div>
         </div>
       </template>
+
+      <div class="env-card unity-card">
+        <div class="unity-card-head">
+          <div>
+            <h4 class="unity-card-title">Unity 自动汉化插件包 &amp; 本地翻译网关</h4>
+            <div class="unity-card-desc">
+              为 Unity 游戏提供 BepInEx、XUnity.AutoTranslator 等运行插件包，并内置本地翻译网关。
+            </div>
+          </div>
+          <button
+            type="button"
+            class="sm"
+            :disabled="unityLoading"
+            @click="loadUnityPlugins()"
+          >
+            {{ unityLoading ? "刷新中..." : "刷新状态" }}
+          </button>
+        </div>
+
+        <div v-if="!unityPlugins" class="rtp-empty">
+          {{ unityLoading ? "正在读取 Unity 插件包状态..." : "尚未获取 Unity 插件包状态，点击右上角「刷新状态」重试。" }}
+        </div>
+
+        <template v-else>
+          <div class="unity-gateway-row">
+            <span
+              class="dot"
+              :class="unityPlugins.gateway_running ? 'ok' : 'warn'"
+            />
+            <span>
+              本地翻译网关：
+              <b>{{ unityPlugins.gateway_running ? "运行中" : "未运行" }}</b>
+              · 地址：<code>{{ unityPlugins.gateway_url || "—" }}</code>
+              · 请求数 {{ unityPlugins.gateway_requests }}
+              · 命中数 {{ unityPlugins.gateway_cache_hits }}
+            </span>
+          </div>
+
+          <div class="unity-dir-row">
+            <span>插件包目录：</span>
+            <code class="rtp-root-path" :title="unityPlugins.plugins_dir">
+              {{ unityPlugins.plugins_dir || "（未提供）" }}
+            </code>
+            <button
+              type="button"
+              class="sm"
+              :disabled="!unityPlugins.plugins_dir"
+              @click="openUnityPluginsDir"
+            >
+              打开目录
+            </button>
+          </div>
+
+          <div class="unity-pack-list">
+            <div
+              v-for="pack in unityPlugins.packs"
+              :key="pack.id"
+              class="unity-pack-row"
+            >
+              <div class="unity-pack-info">
+                <span class="unity-pack-name">{{ pack.label || pack.id }}</span>
+                <span class="rtp-tag">{{ unityRuntimeLabel(pack.runtime) }}</span>
+                <span class="rtp-tag">{{ unityArchLabel(pack.arch) }}</span>
+                <span
+                  class="rtp-state"
+                  :class="pack.installed ? 'ok' : 'warn'"
+                >
+                  {{ pack.installed ? "已就绪" : "未下载" }}
+                </span>
+              </div>
+              <div class="unity-pack-actions">
+                <button
+                  type="button"
+                  class="sm primary"
+                  :disabled="!!unityBusy"
+                  @click="downloadUnityPack(pack)"
+                >
+                  {{ unityBusy === `download:${pack.id}` ? "下载中…" : "⬇ 下载" }}
+                </button>
+                <button
+                  type="button"
+                  class="sm"
+                  :disabled="!!unityBusy"
+                  @click="importUnityPackZip(pack)"
+                >
+                  {{ unityBusy === `import:${pack.id}` ? "导入中…" : "📁 导入 zip" }}
+                </button>
+              </div>
+            </div>
+            <div v-if="unityPlugins.packs.length === 0" class="faint">
+              暂无可用 Unity 插件包。
+            </div>
+          </div>
+        </template>
+      </div>
     </div>
 
     <div v-else-if="tab === 'repos'">
@@ -1954,9 +2133,102 @@ onUnmounted(() => {
   flex-wrap: wrap;
   gap: 8px;
 }
+.unity-card {
+  margin-top: 16px;
+}
+.unity-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.unity-card-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+.unity-card-desc {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-faint);
+}
+.unity-gateway-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 12px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-dim);
+}
+.unity-gateway-row code {
+  font-family: Consolas, "Courier New", monospace;
+  color: var(--text);
+  word-break: break-all;
+}
+.unity-dir-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+.unity-pack-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+.unity-pack-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-elev);
+}
+.unity-pack-info {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+.unity-pack-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  word-break: break-word;
+}
+.unity-pack-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  flex: none;
+}
 @media (max-width: 640px) {
   .rtp-info-grid {
     grid-template-columns: 1fr;
+  }
+  .unity-card-head,
+  .unity-pack-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .unity-card-head > button {
+    align-self: flex-start;
+  }
+  .unity-pack-actions {
+    justify-content: flex-start;
   }
 }
 </style>

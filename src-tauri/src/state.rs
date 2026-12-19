@@ -12,6 +12,7 @@ use crate::play_monitor::PlayMonitor;
 use crate::scanner::ScanControl;
 use crate::transfer::TransferEngine;
 use crate::translation::TranslationRunner;
+use crate::unity_trans::UnityTranslateGateway;
 
 pub struct AppState {
     pub db: Arc<Db>,
@@ -28,6 +29,8 @@ pub struct AppState {
     pub translation: Arc<TranslationRunner>,
     /// 独立修改器窗口的本地 HTTP 桥接状态
     pub cheat: Arc<CheatBridge>,
+    /// Unity 本地翻译网关（XUnity.AutoTranslator 应答服务）
+    pub unity_gateway: Arc<UnityTranslateGateway>,
 }
 
 impl AppState {
@@ -44,6 +47,7 @@ impl AppState {
             meta_sessions: Arc::new(Mutex::new(HashMap::new())),
             translation: Arc::new(TranslationRunner::new()),
             cheat: Arc::new(CheatBridge::new()),
+            unity_gateway: Arc::new(UnityTranslateGateway::new()),
         }
     }
 }

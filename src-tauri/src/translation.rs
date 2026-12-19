@@ -433,18 +433,200 @@ fn save_project(root: &Path, project: &TranslationProject) -> AppResult<()> {
     Ok(())
 }
 
+const TM_LOOKUP_CHUNK: usize = 400;
+
+fn normalize_lang_hint(hint: &str) -> Option<&'static str> {
+    let lower = hint.trim().to_ascii_lowercase().replace('_', "-");
+    let base = lower.split('-').next().unwrap_or("");
+    match base {
+        "ja" | "jp" => Some("ja"),
+        "ko" | "kr" => Some("ko"),
+        "en" => Some("en"),
+        "ru" => Some("ru"),
+        _ => None,
+    }
+}
+
+/// 单句语种自动检测。返回静态语言码（ja / ko / ru / en / zh-CN / auto）。
+pub fn detect_text_lang(text: &str, hint: &str) -> &'static str {
+    let mut has_kana = false;
+    let mut has_hangul = false;
+    let mut has_cyrillic = false;
+    let mut has_latin = false;
+    let mut has_cjk = false;
+    for ch in text.chars() {
+        let code = ch as u32;
+        if (0x3040..=0x30FF).contains(&code) || (0xFF66..=0xFF9F).contains(&code) {
+            has_kana = true;
+        } else if (0xAC00..=0xD7AF).contains(&code) || (0x1100..=0x11FF).contains(&code) {
+            has_hangul = true;
+        } else if (0x0400..=0x04FF).contains(&code) {
+            has_cyrillic = true;
+        } else if ch.is_ascii_alphabetic() {
+            has_latin = true;
+        } else if (0x4E00..=0x9FFF).contains(&code) {
+            has_cjk = true;
+        }
+    }
+    if has_kana {
+        return "ja";
+    }
+    if has_hangul {
+        return "ko";
+    }
+    if has_cyrillic {
+        return "ru";
+    }
+    if has_latin && !has_cjk {
+        return "en";
+    }
+    if has_cjk {
+        if let Some(lang) = normalize_lang_hint(hint) {
+            return lang;
+        }
+        return "zh-CN";
+    }
+    "auto"
+}
+
+fn version_like_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)^v?\d+(?:\.\d+)+(?:[-_][A-Za-z0-9.]+)?$")
+            .expect("valid version regex")
+    })
+}
+
+fn numeric_status_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(?:hp|mp|sp|exp|ap|lv|lvl|level|fps|atk|def|str|agi|vit|int|luk|gold|coin|coins|score|max|min|time|count)\s*[.:：=]?\s*\d+(?:\s*[/:：x×]\s*\d+)?\s*%?$",
+        )
+        .expect("valid numeric status regex")
+    })
+}
+
+fn has_significant_latin(text: &str) -> bool {
+    let mut words = 0usize;
+    let mut letters = 0usize;
+    let mut run = 0usize;
+    for ch in text.chars() {
+        if ch.is_ascii_alphabetic() {
+            run += 1;
+            letters += 1;
+        } else {
+            if run >= 2 {
+                words += 1;
+            }
+            run = 0;
+        }
+    }
+    if run >= 2 {
+        words += 1;
+    }
+    words >= 3 || letters >= 12
+}
+
+fn looks_like_chinese(text: &str) -> bool {
+    let mut has_cjk = false;
+    for ch in text.chars() {
+        let code = ch as u32;
+        if (0x3040..=0x30FF).contains(&code)
+            || (0xFF66..=0xFF9F).contains(&code)
+            || (0xAC00..=0xD7AF).contains(&code)
+            || (0x1100..=0x11FF).contains(&code)
+            || (0x0400..=0x04FF).contains(&code)
+        {
+            return false;
+        }
+        if (0x4E00..=0x9FFF).contains(&code) {
+            has_cjk = true;
+        }
+    }
+    has_cjk && !has_significant_latin(text)
+}
+
+/// 判断实时翻译请求是否可以原样透传（无需机翻）。
+pub fn should_passthrough_live_text(text: &str, target_lang: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    // 纯数字 / 标点 / 符号（不含任何字母类字符）。
+    if !trimmed.chars().any(|ch| ch.is_alphabetic()) {
+        return true;
+    }
+    if version_like_regex().is_match(trimmed) || numeric_status_regex().is_match(trimmed) {
+        return true;
+    }
+    let target = target_lang.trim().to_ascii_lowercase().replace('_', "-");
+    if matches!(target.as_str(), "zh-cn" | "zh-hans") && looks_like_chinese(trimmed) {
+        return true;
+    }
+    false
+}
+
 fn ensure_tm_table(db: &Db) -> AppResult<()> {
-    db.with(|conn| {
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS translation_memory (
+    db.with_mut(|conn| {
+        let exists: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'translation_memory'",
+            [],
+            |r| r.get(0),
+        )?;
+        if exists == 0 {
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS translation_memory (
+                    target_lang TEXT NOT NULL,
+                    source_lang TEXT NOT NULL DEFAULT 'auto',
+                    source      TEXT NOT NULL,
+                    target      TEXT NOT NULL,
+                    updated_at  TEXT NOT NULL,
+                    PRIMARY KEY (target_lang, source_lang, source)
+                )",
+                [],
+            )?;
+            return Ok(());
+        }
+        let has_source_lang = {
+            let mut stmt = conn.prepare("PRAGMA table_info(translation_memory)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            let mut found = false;
+            for name in rows {
+                if name? == "source_lang" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if has_source_lang {
+            return Ok(());
+        }
+        // 旧表（仅 (target_lang, source) 主键）在事务内平滑迁移到复合主键。
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS translation_memory_v2;
+             CREATE TABLE translation_memory_v2 (
                 target_lang TEXT NOT NULL,
+                source_lang TEXT NOT NULL DEFAULT 'auto',
                 source      TEXT NOT NULL,
                 target      TEXT NOT NULL,
                 updated_at  TEXT NOT NULL,
-                PRIMARY KEY (target_lang, source)
-            )",
+                PRIMARY KEY (target_lang, source_lang, source)
+            );",
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO translation_memory_v2 (target_lang, source_lang, source, target, updated_at)
+             SELECT target_lang, 'auto', source, target, updated_at FROM translation_memory",
             [],
         )?;
+        tx.execute("DROP TABLE translation_memory", [])?;
+        tx.execute(
+            "ALTER TABLE translation_memory_v2 RENAME TO translation_memory",
+            [],
+        )?;
+        tx.commit()?;
         Ok(())
     })
 }
@@ -464,23 +646,46 @@ fn tm_count(db: &Db, target_lang: &str) -> AppResult<usize> {
 fn tm_lookup_project(db: &Db, project: &mut TranslationProject) -> AppResult<usize> {
     ensure_tm_table(db)?;
     let lang = project.target_lang.clone();
-    let cached: HashMap<String, String> = db.with(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT source, target FROM translation_memory WHERE target_lang = ?1",
-        )?;
-        let rows = stmt.query_map([&lang], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        let mut map = HashMap::new();
-        for row in rows {
-            if let Ok((s, t)) = row {
-                if !t.trim().is_empty() {
-                    map.insert(s, t);
-                }
-            }
+    // 只收集待译的去重 source，按批（最多 400 条）点查，避免全表拉进内存。
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut sources: Vec<String> = Vec::new();
+    for entry in &project.entries {
+        if !entry.target.trim().is_empty() || entry.source.trim().is_empty() {
+            continue;
         }
-        Ok(map)
-    })?;
+        if seen.insert(entry.source.clone()) {
+            sources.push(entry.source.clone());
+        }
+    }
+    if sources.is_empty() {
+        return Ok(0);
+    }
+    let mut cached: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for chunk in sources.chunks(TM_LOOKUP_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT source_lang, source, target FROM translation_memory WHERE target_lang = ? AND source IN ({placeholders})"
+        );
+        db.with(|conn| {
+            let mut stmt = conn.prepare(&sql)?;
+            let params_iter = std::iter::once(&lang).chain(chunk.iter());
+            let rows = stmt.query_map(rusqlite::params_from_iter(params_iter), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (row_lang, source, target) = row?;
+                if target.trim().is_empty() {
+                    continue;
+                }
+                cached.entry(source).or_default().push((row_lang, target));
+            }
+            Ok(())
+        })?;
+    }
     if cached.is_empty() {
         return Ok(0);
     }
@@ -489,7 +694,16 @@ fn tm_lookup_project(db: &Db, project: &mut TranslationProject) -> AppResult<usi
         if !entry.target.trim().is_empty() {
             continue;
         }
-        if let Some(target) = cached.get(&entry.source) {
+        let Some(candidates) = cached.get(&entry.source) else {
+            continue;
+        };
+        let detected = detect_text_lang(&entry.source, "auto");
+        let chosen = candidates
+            .iter()
+            .find(|(lang, _)| lang == detected)
+            .or_else(|| candidates.iter().find(|(lang, _)| lang == "auto"))
+            .or_else(|| candidates.first());
+        if let Some((_, target)) = chosen {
             entry.target = target.clone();
             hits += 1;
         }
@@ -497,7 +711,48 @@ fn tm_lookup_project(db: &Db, project: &mut TranslationProject) -> AppResult<usi
     Ok(hits)
 }
 
-fn tm_store_pairs(db: &Db, target_lang: &str, pairs: &[(String, String)]) -> AppResult<usize> {
+/// 单条 TM 点查：先按检测语种精确命中，未命中再兜底 `auto`。
+pub fn tm_lookup_one(
+    db: &Db,
+    target_lang: &str,
+    source_hint: &str,
+    source: &str,
+) -> AppResult<Option<String>> {
+    ensure_tm_table(db)?;
+    let detected = detect_text_lang(source, source_hint);
+    let target_lang = target_lang.trim();
+    let mut langs: Vec<&str> = vec![detected];
+    if detected != "auto" {
+        langs.push("auto");
+    }
+    for lang in langs {
+        let found: Option<String> = db.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT target FROM translation_memory WHERE target_lang = ?1 AND source_lang = ?2 AND source = ?3 LIMIT 1",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![target_lang, lang, source])?;
+            let mut out = None;
+            if let Some(row) = rows.next()? {
+                let value: String = row.get(0)?;
+                if !value.trim().is_empty() {
+                    out = Some(value);
+                }
+            }
+            Ok(out)
+        })?;
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
+
+pub fn tm_store_pairs_with_hint(
+    db: &Db,
+    target_lang: &str,
+    source_hint: &str,
+    pairs: &[(String, String)],
+) -> AppResult<usize> {
     if pairs.is_empty() {
         return Ok(0);
     }
@@ -509,20 +764,71 @@ fn tm_store_pairs(db: &Db, target_lang: &str, pairs: &[(String, String)]) -> App
         let mut written = 0usize;
         {
             let mut stmt = tx.prepare(
-                "INSERT OR REPLACE INTO translation_memory (target_lang, source, target, updated_at)
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT OR REPLACE INTO translation_memory (target_lang, source_lang, source, target, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
             for (src, dst) in pairs {
                 if src.trim().is_empty() || dst.trim().is_empty() || src.trim() == dst.trim() {
                     continue;
                 }
-                stmt.execute(rusqlite::params![&lang, src, dst, &ts])?;
+                let source_lang = detect_text_lang(src, source_hint);
+                stmt.execute(rusqlite::params![&lang, source_lang, src, dst, &ts])?;
                 written += 1;
             }
         }
         tx.commit()?;
         Ok(written)
     })
+}
+
+fn tm_store_pairs(db: &Db, target_lang: &str, pairs: &[(String, String)]) -> AppResult<usize> {
+    tm_store_pairs_with_hint(db, target_lang, "auto", pairs)
+}
+
+/// 实时单句翻译入口（供 Unity 本地 HTTP 网关调用）。
+pub fn translate_live_text(
+    db: &Db,
+    text: &str,
+    from_hint: &str,
+    to_lang: &str,
+) -> AppResult<String> {
+    let cfg = load_config(db)?;
+    let target = if to_lang.trim().is_empty() {
+        cfg.target_lang.clone()
+    } else {
+        to_lang.trim().to_string()
+    };
+    if should_passthrough_live_text(text, &target) {
+        return Ok(text.to_string());
+    }
+    if let Some(hit) = tm_lookup_one(db, &target, from_hint, text)? {
+        if !hit.trim().is_empty() && hit.trim() != text.trim() {
+            return Ok(hit);
+        }
+    }
+    let mut live_cfg = cfg.clone();
+    live_cfg.target_lang = target.clone();
+    live_cfg.batch_size = 1;
+    let detected = detect_text_lang(text, from_hint);
+    live_cfg.source_lang = if detected != "auto" {
+        detected.to_string()
+    } else {
+        normalize_lang_hint(from_hint).unwrap_or("auto").to_string()
+    };
+    let client = client_for(db, &live_cfg)?;
+    let texts = vec![text.to_string()];
+    let response = if live_cfg.provider == "free" {
+        request_free_translations(&client, &live_cfg, &texts)?
+    } else {
+        request_translations_adaptive(&client, &live_cfg, &texts)?
+    };
+    let translated = response.get("0").cloned().unwrap_or_default();
+    if translated.trim().is_empty() || translated.trim() == text.trim() {
+        return Ok(text.to_string());
+    }
+    let pair = vec![(text.to_string(), translated.clone())];
+    let _ = tm_store_pairs_with_hint(db, &target, &live_cfg.source_lang, &pair);
+    Ok(translated)
 }
 
 fn make_status(
@@ -3512,6 +3818,240 @@ mod tests {
         let hits = tm_lookup_project(&db, &mut fresh).unwrap();
         assert_eq!(hits, 1);
         assert_eq!(fresh.entries[0].target, "你好");
+
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrates_legacy_translation_memory_without_source_lang() {
+        let root = temp_root("tm-migrate");
+        let db = Db::open(&root.join("test.db")).unwrap();
+        db.with_mut(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE translation_memory (
+                    target_lang TEXT NOT NULL,
+                    source      TEXT NOT NULL,
+                    target      TEXT NOT NULL,
+                    updated_at  TEXT NOT NULL,
+                    PRIMARY KEY (target_lang, source)
+                );
+                INSERT INTO translation_memory (target_lang, source, target, updated_at) VALUES
+                    ('zh-CN', '攻撃', '攻击', '2024-01-01'),
+                    ('zh-CN', 'Hello', '你好', '2024-01-01'),
+                    ('en', '攻撃', 'Attack', '2024-01-01');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        ensure_tm_table(&db).unwrap();
+        assert_eq!(tm_count(&db, "zh-CN").unwrap(), 2);
+        assert_eq!(tm_count(&db, "en").unwrap(), 1);
+
+        let columns: Vec<String> = db
+            .with(|conn| {
+                let mut stmt = conn.prepare("PRAGMA table_info(translation_memory)")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row?);
+                }
+                Ok(out)
+            })
+            .unwrap();
+        assert_eq!(
+            columns,
+            vec!["target_lang", "source_lang", "source", "target", "updated_at"]
+        );
+
+        let legacy_auto: i64 = db
+            .with(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM translation_memory WHERE source_lang = 'auto'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(legacy_auto, 3);
+
+        // 旧数据（source_lang='auto'）仍可兜底命中。
+        assert_eq!(
+            tm_lookup_one(&db, "zh-CN", "auto", "攻撃").unwrap().as_deref(),
+            Some("攻击")
+        );
+        assert_eq!(
+            tm_lookup_one(&db, "zh-CN", "auto", "Hello").unwrap().as_deref(),
+            Some("你好")
+        );
+
+        // 再次初始化保持幂等，不丢数据。
+        ensure_tm_table(&db).unwrap();
+        assert_eq!(tm_count(&db, "zh-CN").unwrap(), 2);
+
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_live_text_languages() {
+        assert_eq!(detect_text_lang("こんにちは世界", "auto"), "ja");
+        assert_eq!(detect_text_lang("カタカナ", "auto"), "ja");
+        assert_eq!(detect_text_lang("ｶﾀｶﾅ", "auto"), "ja");
+        assert_eq!(detect_text_lang("Hello world", "auto"), "en");
+        assert_eq!(detect_text_lang("안녕하세요", "auto"), "ko");
+        assert_eq!(detect_text_lang("Привет", "auto"), "ru");
+        assert_eq!(detect_text_lang("勇者", "auto"), "zh-CN");
+        assert_eq!(detect_text_lang("勇者", "ja"), "ja");
+        assert_eq!(detect_text_lang("勇者", "ja-JP"), "ja");
+        assert_eq!(detect_text_lang("勇者", "ko"), "ko");
+        assert_eq!(detect_text_lang("勇者", "en"), "en");
+        assert_eq!(detect_text_lang("勇者", "ru"), "ru");
+        assert_eq!(detect_text_lang("Hello 勇者", "auto"), "zh-CN");
+        assert_eq!(detect_text_lang("12345", "auto"), "auto");
+    }
+
+    #[test]
+    fn passes_through_non_translatable_live_text() {
+        for text in [
+            "",
+            "   ",
+            "12345",
+            "1,234.56",
+            "!!! ...",
+            "v1.0.2",
+            "1.2.3",
+            "HP 120/120",
+            "Lv.99",
+            "FPS: 60",
+        ] {
+            assert!(
+                should_passthrough_live_text(text, "zh-CN"),
+                "expected passthrough for {text:?}"
+            );
+        }
+        assert!(should_passthrough_live_text("这是一段已经翻译好的中文。", "zh-CN"));
+        assert!(should_passthrough_live_text("这是中文 HP 120/120", "zh-Hans"));
+        assert!(!should_passthrough_live_text(
+            "Hello world, this needs translation.",
+            "zh-CN"
+        ));
+        assert!(!should_passthrough_live_text("こんにちは世界", "zh-CN"));
+        assert!(!should_passthrough_live_text(
+            "这是中文 but it has a fairly long English sentence inside",
+            "zh-CN"
+        ));
+        assert!(!should_passthrough_live_text("你好", "en"));
+    }
+
+    #[test]
+    fn reuses_translation_memory_for_japanese_english_mixed_text() {
+        let root = temp_root("tm-mixed");
+        let db = Db::open(&root.join("test.db")).unwrap();
+        let written = tm_store_pairs_with_hint(
+            &db,
+            "zh-CN",
+            "auto",
+            &[(
+                "こんにちは Hello".to_string(),
+                "你好 Hello".to_string(),
+            )],
+        )
+        .unwrap();
+        assert_eq!(written, 1);
+        let stored_lang: String = db
+            .with(|conn| {
+                Ok(conn.query_row(
+                    "SELECT source_lang FROM translation_memory WHERE target_lang = 'zh-CN' AND source = 'こんにちは Hello'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(stored_lang, "ja");
+        assert_eq!(
+            tm_lookup_one(&db, "zh-CN", "auto", "こんにちは Hello")
+                .unwrap()
+                .as_deref(),
+            Some("你好 Hello")
+        );
+
+        let mut project = TranslationProject {
+            version: PROJECT_VERSION,
+            engine: "mz".into(),
+            target_lang: "zh-CN".into(),
+            data_dir: "data".into(),
+            created_at: "t".into(),
+            updated_at: "t".into(),
+            applied_at: None,
+            entries: vec![TranslationEntry {
+                file: "a".into(),
+                pointer: "/0".into(),
+                source: "こんにちは Hello".into(),
+                target: String::new(),
+                kind: "field".into(),
+            }],
+        };
+        assert_eq!(tm_lookup_project(&db, &mut project).unwrap(), 1);
+        assert_eq!(project.entries[0].target, "你好 Hello");
+
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn looks_up_translation_memory_in_batches() {
+        let root = temp_root("tm-batch");
+        let db = Db::open(&root.join("test.db")).unwrap();
+        let pairs: Vec<(String, String)> = (0..450)
+            .map(|i| (format!("Line {i}"), format!("行 {i}")))
+            .collect();
+        assert_eq!(tm_store_pairs(&db, "zh-CN", &pairs).unwrap(), 450);
+        // 旧数据以 auto 存储，验证非精确语种兜底命中。
+        db.with_mut(|conn| {
+            conn.execute(
+                "INSERT INTO translation_memory (target_lang, source_lang, source, target, updated_at)
+                 VALUES ('zh-CN', 'auto', 'レガシー', '旧译', 't')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let mut entries: Vec<TranslationEntry> = (0..450)
+            .map(|i| TranslationEntry {
+                file: "a".into(),
+                pointer: format!("/{i}"),
+                source: format!("Line {i}"),
+                target: String::new(),
+                kind: "field".into(),
+            })
+            .collect();
+        entries.push(TranslationEntry {
+            file: "a".into(),
+            pointer: "/450".into(),
+            source: "レガシー".into(),
+            target: String::new(),
+            kind: "field".into(),
+        });
+        let mut project = TranslationProject {
+            version: PROJECT_VERSION,
+            engine: "mz".into(),
+            target_lang: "zh-CN".into(),
+            data_dir: "data".into(),
+            created_at: "t".into(),
+            updated_at: "t".into(),
+            applied_at: None,
+            entries,
+        };
+        let hits = tm_lookup_project(&db, &mut project).unwrap();
+        assert_eq!(hits, 451);
+        assert_eq!(project.entries[0].target, "行 0");
+        assert_eq!(project.entries[399].target, "行 399");
+        assert_eq!(project.entries[400].target, "行 400");
+        assert_eq!(project.entries[449].target, "行 449");
+        assert_eq!(project.entries[450].target, "旧译");
 
         drop(db);
         let _ = fs::remove_dir_all(&root);

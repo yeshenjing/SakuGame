@@ -23,6 +23,7 @@ pub mod state;
 pub mod store;
 pub mod transfer;
 pub mod translation;
+pub mod unity_trans;
 
 use tauri::{Emitter, Manager};
 
@@ -82,6 +83,8 @@ pub fn run() {
                 logger::warn("startup", &format!("plugins::scan 失败：{e}"));
             }
             let state = state::AppState::new(db);
+            // Unity 本地翻译网关随应用常驻（失败不阻断启动）
+            let _ = state.unity_gateway.ensure_started(state.db.clone());
             // v0.5.0：注入 play://state 事件出口并启动游玩监控 supervisor（无会话时休眠）
             // 游戏启动运行后自动最小化 SakuGame 主窗口（独立修改器子窗口保持可见），全部游戏关闭后自动还原显示。
             let play_app = app.handle().clone();
@@ -260,6 +263,13 @@ pub fn run() {
             commands::vxace_archive_status,
             commands::vxace_unpack_archive,
             commands::vxace_restore_archive,
+            commands::unity_plugins_status,
+            commands::unity_download_plugin_pack,
+            commands::unity_import_plugin_zip,
+            commands::unity_inspect_game,
+            commands::unity_install_translator,
+            commands::unity_update_config,
+            commands::unity_uninstall_translator,
             commands::runtime_env_status,
             commands::runtime_preflight_game,
             commands::runtime_register_rtp,

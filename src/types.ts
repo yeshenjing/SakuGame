@@ -1268,3 +1268,50 @@ export interface VxAceUnpackResult {
   archive_backup_path: string;
   status: VxAceArchiveStatus;
 }
+
+// ---- Unity 自动汉化（BepInEx + XUnity.AutoTranslator）----
+
+export interface UnityPluginPackInfo {
+  id: string;
+  label: string;
+  runtime: string;
+  arch: string;
+  kind: string;
+  filename: string;
+  download_url: string;
+  installed: boolean;
+  file_size: number;
+}
+
+export interface UnityPluginsStatus {
+  plugins_dir: string;
+  packs: UnityPluginPackInfo[];
+  gateway_url: string;
+  gateway_running: boolean;
+  gateway_requests: number;
+  gateway_cache_hits: number;
+}
+
+export interface UnityGameProfile {
+  is_unity: boolean;
+  game_root: string;
+  runtime: string;
+  arch: string;
+  has_bepinex: boolean;
+  has_auto_translator: boolean;
+  has_reipatcher: boolean;
+  managed_by_saku: boolean;
+  installed: boolean;
+  required_pack_ids: string[];
+  missing_pack_ids: string[];
+  source_lang: string;
+  override_font_zh: boolean;
+  cached_translation_count: number;
+  translation_dir: string;
+  gateway_url: string;
+}
+
+export interface UnityInstallOptions {
+  source_lang?: string | null;
+  override_font_zh?: boolean | null;
+}

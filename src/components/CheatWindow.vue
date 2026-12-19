@@ -214,7 +214,7 @@ const trConfig = ref<TranslationConfig>({
   provider: "free",
   free_engine: "auto",
   target_lang: "zh-CN",
-  source_lang: "ja",
+  source_lang: "auto",
   batch_size: 50,
   free_concurrency: 6,
   online_concurrency: 4,
@@ -2853,6 +2853,16 @@ onBeforeUnmount(() => {
 
           <!-- 翻译渠道与模型配置 -->
           <template v-else>
+            <div class="mt-row mt-row-wrap">
+              <span class="row-label">源语言:</span>
+              <select v-model="trConfig.source_lang" class="mt-select w-sel">
+                <option value="auto">自动检测（日/英/韩/俄）</option>
+                <option value="ja">日语 (ja)</option>
+                <option value="en">英语 (en)</option>
+                <option value="ko">韩语 (ko)</option>
+                <option value="ru">俄语 (ru)</option>
+              </select>
+            </div>
             <!-- 免费渠道配置 -->
             <div v-if="trConfig.provider === 'free'" class="tr-cfg-body">
               <div class="mt-row mt-row-wrap">

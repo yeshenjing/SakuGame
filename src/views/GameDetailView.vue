@@ -24,6 +24,7 @@ import EvictionRecommendDialog from "../components/EvictionRecommendDialog.vue";
 import LaunchConfigDialog from "../components/LaunchConfigDialog.vue";
 import MetadataDialog from "../components/MetadataDialog.vue";
 import TranslationDialog from "../components/TranslationDialog.vue";
+import UnityTranslatorDialog from "../components/UnityTranslatorDialog.vue";
 import WritebackDialog from "../components/WritebackDialog.vue";
 import type {
   CollectionRow,
@@ -79,6 +80,13 @@ const isVxAce = computed(() => {
   const d = detail.value;
   if (!d) return false;
   return d.engine_kind === "vxace" || d.game_engine === "vxace";
+});
+// Unity 自动汉化弹窗（顶栏「🌐 Unity 汉化」入口）
+const unityTransOpen = ref(false);
+const isUnity = computed(() => {
+  const d = detail.value;
+  if (!d) return false;
+  return d.engine_kind === "unity" || d.game_engine === "unity";
 });
 // VX Ace 加密包（Game.rgss3a）解包 / 还原状态
 const vxaceArchive = ref<VxAceArchiveStatus | null>(null);
@@ -1483,6 +1491,14 @@ onUnmounted(() => {
           {{ vxaceArchiveBusy ? "还原中…" : "↩ 还原加密包" }}
         </button>
         <button
+          v-if="isUnity"
+          class="pill-trans-btn"
+          title="打开 Unity 自动汉化"
+          @click="unityTransOpen = true"
+        >
+          🌐 Unity 汉化
+        </button>
+        <button
           :disabled="!detail.absolute_path"
           :title="detail.absolute_path || '游戏目录不可达'"
           @click="openGameFolder"
@@ -2114,6 +2130,14 @@ onUnmounted(() => {
     @close="translationOpen = false"
     @toast="(t, err) => emit('toast', t, err)"
     @changed="load()"
+  />
+  <UnityTranslatorDialog
+    v-if="detail"
+    :open="unityTransOpen"
+    :game-id="props.gameId"
+    :game-title="meta?.title || detail.display_name || ''"
+    @close="unityTransOpen = false"
+    @toast="(m, e) => emit('toast', m, e)"
   />
   <div
     v-if="zoomImage"

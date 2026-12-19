@@ -679,7 +679,13 @@ function close() {
           </div>
           <div class="tr-row">
             <label>源语言</label>
-            <input v-model="config.source_lang" placeholder="auto" />
+            <select v-model="config.source_lang" :disabled="busy">
+              <option value="auto">自动检测（日/英/韩/俄）</option>
+              <option value="ja">日语 (ja)</option>
+              <option value="en">英语 (en)</option>
+              <option value="ko">韩语 (ko)</option>
+              <option value="ru">俄语 (ru)</option>
+            </select>
           </div>
           <div class="tr-config-buttons">
             <button :disabled="busy" @click="saveConfig()">保存设置</button>

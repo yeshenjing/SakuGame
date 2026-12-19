@@ -7203,6 +7203,108 @@ pub async fn vxace_restore_archive(
     .map_err(|e| AppError::Internal(format!("还原 Game.rgss3a 失败：{e}")))?
 }
 
+// ---------------------------------------------------------------------------
+// Unity 翻译插件 / 本地翻译网关
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn unity_plugins_status(
+    state: State<'_, AppState>,
+) -> AppResult<crate::unity_trans::UnityPluginsStatus> {
+    let _ = state.unity_gateway.ensure_started(state.db.clone());
+    Ok(crate::unity_trans::get_plugins_status(&state.unity_gateway))
+}
+
+#[tauri::command]
+pub async fn unity_download_plugin_pack(
+    pack_id: String,
+) -> AppResult<crate::unity_trans::UnityPluginPackInfo> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::unity_trans::download_plugin_pack(&pack_id)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("下载 Unity 插件包失败：{e}")))?
+}
+
+#[tauri::command]
+pub async fn unity_import_plugin_zip(
+    pack_id: String,
+    zip_path: String,
+) -> AppResult<crate::unity_trans::UnityPluginPackInfo> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::unity_trans::import_plugin_zip(&pack_id, Path::new(&zip_path))
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("导入 Unity 插件包失败：{e}")))?
+}
+
+#[tauri::command]
+pub async fn unity_inspect_game(
+    state: State<'_, AppState>,
+    game_id: i64,
+) -> AppResult<crate::unity_trans::UnityGameProfile> {
+    let db = state.db.clone();
+    let gateway = state.unity_gateway.clone();
+    let _ = gateway.ensure_started(db.clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = resolve_translation_root(&db, game_id)?;
+        crate::unity_trans::inspect_game(&root, &gateway)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("检查 Unity 游戏失败：{e}")))?
+}
+
+#[tauri::command]
+pub async fn unity_install_translator(
+    state: State<'_, AppState>,
+    game_id: i64,
+    opts: crate::unity_trans::UnityInstallOptions,
+) -> AppResult<crate::unity_trans::UnityGameProfile> {
+    let db = state.db.clone();
+    let gateway = state.unity_gateway.clone();
+    let _ = gateway.ensure_started(db.clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = resolve_translation_root(&db, game_id)?;
+        crate::unity_trans::install_translator(&root, opts, &gateway)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("安装 Unity 翻译插件失败：{e}")))?
+}
+
+#[tauri::command]
+pub async fn unity_update_config(
+    state: State<'_, AppState>,
+    game_id: i64,
+    opts: crate::unity_trans::UnityInstallOptions,
+) -> AppResult<crate::unity_trans::UnityGameProfile> {
+    let db = state.db.clone();
+    let gateway = state.unity_gateway.clone();
+    let _ = gateway.ensure_started(db.clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = resolve_translation_root(&db, game_id)?;
+        crate::unity_trans::update_config(&root, opts, &gateway)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("更新 Unity 翻译配置失败：{e}")))?
+}
+
+#[tauri::command]
+pub async fn unity_uninstall_translator(
+    state: State<'_, AppState>,
+    game_id: i64,
+    keep_translations: bool,
+) -> AppResult<crate::unity_trans::UnityGameProfile> {
+    let db = state.db.clone();
+    let gateway = state.unity_gateway.clone();
+    let _ = gateway.ensure_started(db.clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = resolve_translation_root(&db, game_id)?;
+        crate::unity_trans::uninstall_translator(&root, keep_translations, &gateway)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("卸载 Unity 翻译插件失败：{e}")))?
+}
+
 #[tauri::command]
 pub fn runtime_env_status() -> AppResult<runtime_env::RuntimeEnvStatus> {
     Ok(runtime_env::get_env_status())

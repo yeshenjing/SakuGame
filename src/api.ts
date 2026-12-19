@@ -68,6 +68,10 @@ import type {
   TransferProgressEvent,
   TransferTaskView,
   UnblockOutcome,
+  UnityGameProfile,
+  UnityInstallOptions,
+  UnityPluginPackInfo,
+  UnityPluginsStatus,
   VersionState,
   VideoAvailability,
   VxAceArchiveStatus,
@@ -527,6 +531,21 @@ export const api = {
     invoke<VxAceUnpackResult>("vxace_unpack_archive", { gameId }),
   vxaceRestoreArchive: (gameId: number) =>
     invoke<VxAceArchiveStatus>("vxace_restore_archive", { gameId }),
+
+  // ---- Unity 自动汉化（BepInEx + XUnity.AutoTranslator） ----
+  unityPluginsStatus: () => invoke<UnityPluginsStatus>("unity_plugins_status"),
+  unityDownloadPluginPack: (packId: string) =>
+    invoke<UnityPluginPackInfo>("unity_download_plugin_pack", { packId }),
+  unityImportPluginZip: (packId: string, zipPath: string) =>
+    invoke<UnityPluginPackInfo>("unity_import_plugin_zip", { packId, zipPath }),
+  unityInspectGame: (gameId: number) =>
+    invoke<UnityGameProfile>("unity_inspect_game", { gameId }),
+  unityInstallTranslator: (gameId: number, opts: UnityInstallOptions) =>
+    invoke<UnityGameProfile>("unity_install_translator", { gameId, opts }),
+  unityUpdateConfig: (gameId: number, opts: UnityInstallOptions) =>
+    invoke<UnityGameProfile>("unity_update_config", { gameId, opts }),
+  unityUninstallTranslator: (gameId: number, keepTranslations: boolean) =>
+    invoke<UnityGameProfile>("unity_uninstall_translator", { gameId, keepTranslations }),
 };
 
 export function onScanProgress(cb: (p: ScanProgress) => void): Promise<UnlistenFn> {
