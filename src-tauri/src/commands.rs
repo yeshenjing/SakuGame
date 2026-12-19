@@ -392,6 +392,11 @@ pub fn get_game(state: State<'_, AppState>, game_id: i64) -> AppResult<GameDetai
 
         let versions = load_versions(conn, game_id)?;
         let abs = absolute_path(conn, &row)?;
+        if let Some(ref abs_path) = abs {
+            let (eng, has_tr) = detect_game_engine_and_translation(Path::new(abs_path));
+            row.game_engine = eng;
+            row.has_translation = has_tr;
+        }
         let meta = metadata::load_game_metadata(conn, game_id)?;
         // v0.6.0 v2：「我的随笔」独立存 games.user_notes_json，与在线元数据互不影响
         let user_notes = load_user_notes(conn, game_id)?;
@@ -2066,7 +2071,7 @@ fn detect_game_engine_cached(root: &Path) -> String {
                         found = "vxace";
                         break;
                     }
-                    if p.join("UnityPlayer.dll").is_file() {
+                    if p.join("UnityPlayer.dll").is_file() || p.join("GameAssembly.dll").is_file() {
                         found = "unity";
                         break;
                     }
