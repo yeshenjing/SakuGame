@@ -3413,7 +3413,7 @@ mod tests {
                     kind: "dialogue".into(),
                 },
                 TranslationEntry {
-                    file: "Map002.json".into(),
+                    file: "Map009.json".into(),
                     pointer: "/1".into(),
                     source: "Hello".into(),
                     target: "旧译".into(),
