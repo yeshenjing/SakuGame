@@ -754,6 +754,41 @@ pub fn frames_similar(a: &[u8; 64], b: &[u8; 64]) -> bool {
     diff <= 3 * 64
 }
 
+/// 面向「黑底细白字」游戏对话框的高敏像素级变化检测：
+/// 均匀采样约 16,000 个像素点，统计灰度跳变 >= 24 的点数；
+/// 只要有 >= 12 个采样点发生明显亮度跳变（哪怕只换了 1~2 个字），立即判为画面变化。
+pub fn frames_pixels_changed(
+    prev_bgr: &[u8],
+    curr_bgr: &[u8],
+    width: usize,
+    height: usize,
+) -> bool {
+    if prev_bgr.len() != curr_bgr.len() || width == 0 || height == 0 {
+        return true;
+    }
+    let total_pixels = width.saturating_mul(height);
+    let expected_len = total_pixels.saturating_mul(3);
+    if prev_bgr.len() < expected_len {
+        return true;
+    }
+    let step = (total_pixels / 16_000).max(1);
+    let mut changed_samples = 0usize;
+    let mut pixel_idx = 0usize;
+    while pixel_idx < total_pixels {
+        let off = pixel_idx * 3;
+        let l1 = (prev_bgr[off] as i32 + prev_bgr[off + 1] as i32 + prev_bgr[off + 2] as i32) / 3;
+        let l2 = (curr_bgr[off] as i32 + curr_bgr[off + 1] as i32 + curr_bgr[off + 2] as i32) / 3;
+        if (l1 - l2).abs() >= 24 {
+            changed_samples += 1;
+            if changed_samples >= 12 {
+                return true;
+            }
+        }
+        pixel_idx += step;
+    }
+    false
+}
+
 // ---------------------------------------------------------------------------
 // Win32 GDI 屏幕抓图
 // ---------------------------------------------------------------------------
@@ -1718,9 +1753,10 @@ impl OcrService {
         })
     }
 
-    /// 自动追翻守护循环：仅当画面变化且 OCR 文本变化时才重新翻译并推送。
+    /// 自动追翻守护循环：像素级敏锐检测变化 + 打字机防半句稳帧等待，
+    /// 仅当画面变化且 OCR 文本变化时才重新翻译并推送。
     fn watch_loop(&self, app: AppHandle, db: Arc<Db>, generation: u64) {
-        let mut last_frame: Option<[u8; 64]> = None;
+        let mut last_bgr: Option<(Vec<u8>, u32, u32)> = None;
         loop {
             if !self.inner.watch_generation_active(generation) {
                 return;
@@ -1735,7 +1771,7 @@ impl OcrService {
             let Some(region) = self.inner.last_region() else {
                 continue;
             };
-            let (bgr, width, height) =
+            let (mut bgr, mut width, mut height) =
                 match capture_region(region.x, region.y, region.width, region.height) {
                     Ok(captured) => captured,
                     Err(err) => {
@@ -1743,13 +1779,43 @@ impl OcrService {
                         continue;
                     }
                 };
-            let fingerprint = compute_frame_fingerprint(&bgr, width as usize, height as usize);
-            if last_frame
-                .map(|previous| frames_similar(&previous, &fingerprint))
-                .unwrap_or(false)
-            {
+            let unchanged = last_bgr
+                .as_ref()
+                .map(|(prev, pw, ph)| {
+                    *pw == width
+                        && *ph == height
+                        && !frames_pixels_changed(prev, &bgr, width as usize, height as usize)
+                })
+                .unwrap_or(false);
+            if unchanged {
                 continue;
             }
+
+            // 打字机防半句稳帧：检测到变化后短暂等待文字打印定格（最多等 2 拍约 420ms）。
+            for _ in 0..2 {
+                if !self.sleep_watch_tick(generation, 210) {
+                    return;
+                }
+                if !self.inner.is_watching() {
+                    break;
+                }
+                if let Ok((next_bgr, nw, nh)) =
+                    capture_region(region.x, region.y, region.width, region.height)
+                {
+                    let still_changing = nw != width
+                        || nh != height
+                        || frames_pixels_changed(&bgr, &next_bgr, nw as usize, nh as usize);
+                    bgr = next_bgr;
+                    width = nw;
+                    height = nh;
+                    if !still_changing {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+
             let result = match self.recognize_bgr_and_translate(&db, &bgr, width, height) {
                 Ok(result) => result,
                 Err(err) => {
@@ -1757,7 +1823,7 @@ impl OcrService {
                     continue;
                 }
             };
-            last_frame = Some(fingerprint);
+            last_bgr = Some((bgr, width, height));
             if !self.inner.watch_generation_active(generation) {
                 return;
             }
@@ -1896,6 +1962,26 @@ mod tests {
         assert!(!frames_similar(&fa, &fc));
         // 空输入不 panic
         assert_eq!(compute_frame_fingerprint(&[], 0, 0), [0u8; 64]);
+
+        // 模拟黑底细白字换句（仅 3% 像素变化，旧 8x8 均值会漏检，新像素级检测必须命中）
+        let w = 200usize;
+        let h = 40usize;
+        let mut line1 = vec![15u8; w * h * 3];
+        let mut line2 = vec![15u8; w * h * 3];
+        for x in 10..50 {
+            for y in 15..20 {
+                let off1 = (y * w + x) * 3;
+                line1[off1] = 240;
+                line1[off1 + 1] = 240;
+                line1[off1 + 2] = 240;
+                let off2 = (y * w + x + 60) * 3;
+                line2[off2] = 240;
+                line2[off2 + 1] = 240;
+                line2[off2 + 2] = 240;
+            }
+        }
+        assert!(!frames_pixels_changed(&line1, &line1, w, h));
+        assert!(frames_pixels_changed(&line1, &line2, w, h));
     }
 
     #[test]
