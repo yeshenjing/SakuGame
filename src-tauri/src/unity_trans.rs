@@ -705,9 +705,13 @@ fn inspect_game_with_plugins_dir(
     let override_font_zh = config
         .as_deref()
         .map(|text| {
-            read_ini_value(text, "Behaviour", "OverrideFont")
+            let has_ugui = read_ini_value(text, "Behaviour", "OverrideFont")
                 .map(|value| !trim_ini_value(&value).is_empty())
-                .unwrap_or(false)
+                .unwrap_or(false);
+            let has_tmp = read_ini_value(text, "Behaviour", "FallbackFontTextMeshPro")
+                .map(|value| !trim_ini_value(&value).is_empty())
+                .unwrap_or(false);
+            has_ugui || has_tmp
         })
         .unwrap_or(false);
 
@@ -865,11 +869,102 @@ fn extract_pack(
     Ok(())
 }
 
+fn detect_unity_major_version(game_root: &Path) -> Option<u32> {
+    let entries = fs::read_dir(game_root).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !name.ends_with("_data") {
+            continue;
+        }
+        for candidate in ["globalgamemanagers", "data.unity3d", "mainData"] {
+            let file = path.join(candidate);
+            let Ok(mut f) = fs::File::open(&file) else {
+                continue;
+            };
+            let mut buf = [0u8; 256];
+            let Ok(n) = f.read(&mut buf) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&buf[..n]);
+            for token in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '.') {
+                if let Some((major_str, rest)) = token.split_once('.') {
+                    if rest.contains('.') && (rest.contains('f') || rest.contains('p') || rest.contains('b')) {
+                        if let Ok(major) = major_str.parse::<u32>() {
+                            if (5..=9999).contains(&major) {
+                                return Some(major);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn pick_tmp_fallback_font(plugins_dir: &Path, major: Option<u32>) -> Option<(String, PathBuf)> {
+    let fonts_dir = plugins_dir.join("TMP_Fonts");
+    if !fonts_dir.is_dir() {
+        return None;
+    }
+    let candidates: &[&str] = match major {
+        Some(m) if m >= 6000 => &["arialuni_sdf_u6000", "arialuni_sdf_u2022"],
+        Some(2022) => &["arialuni_sdf_u2022", "arialuni_sdf_u2021"],
+        Some(2021) => &["arialuni_sdf_u2021", "arialuni_sdf_u2022", "arialuni_sdf_u2019"],
+        Some(2019 | 2020) => &["arialuni_sdf_u2019", "arialuni_sdf_u2018"],
+        Some(2018) => &["arialuni_sdf_u2018", "arialuni_sdf_u2019"],
+        Some(_) => &["arialuni_sdf-u55to2017", "arialuni_sdf_u2018"],
+        None => &["arialuni_sdf_u2022", "arialuni_sdf_u2019", "arialuni_sdf_u6000"],
+    };
+    for name in candidates {
+        let p = fonts_dir.join(name);
+        if p.is_file() {
+            return Some(((*name).to_string(), p));
+        }
+    }
+    None
+}
+
+fn deploy_tmp_fallback_font(
+    game_root: &Path,
+    plugins_dir: &Path,
+    manifest: Option<&mut UnityManifest>,
+) -> Option<String> {
+    let major = detect_unity_major_version(game_root);
+    let (font_name, src_path) = pick_tmp_fallback_font(plugins_dir, major)?;
+    let dst_path = game_root.join(&font_name);
+    let existed = dst_path.is_file();
+    if !existed {
+        if fs::hard_link(&src_path, &dst_path).is_err() {
+            fs::copy(&src_path, &dst_path).ok()?;
+        }
+        if let Some(m) = manifest {
+            push_created_file(&mut m.created_files, &font_name);
+        }
+    }
+    Some(font_name)
+}
+
 fn build_config_updates(
     source_lang: &str,
     override_font_zh: bool,
+    tmp_fallback_font: Option<&str>,
     gateway_url: &str,
 ) -> Vec<(&'static str, &'static str, String)> {
+    let ugui_font = if override_font_zh && tmp_fallback_font.is_none() {
+        "Microsoft YaHei".to_string()
+    } else {
+        String::new()
+    };
+    let tmp_font = if override_font_zh {
+        tmp_fallback_font.unwrap_or("").to_string()
+    } else {
+        String::new()
+    };
     vec![
         ("Service", "Endpoint", "CustomTranslate".to_string()),
         ("Service", "FallbackEndpoint", String::new()),
@@ -883,15 +978,8 @@ fn build_config_updates(
             "MaxCharactersPerTranslation",
             "500".to_string(),
         ),
-        (
-            "Behaviour",
-            "OverrideFont",
-            if override_font_zh {
-                "Microsoft YaHei".to_string()
-            } else {
-                String::new()
-            },
-        ),
+        ("Behaviour", "OverrideFont", ugui_font),
+        ("Behaviour", "FallbackFontTextMeshPro", tmp_font),
         (
             "Behaviour",
             "OutputFile",
@@ -985,6 +1073,7 @@ fn update_config_text(existing: &str, updates: &[(&str, &str, String)]) -> Strin
 
 fn write_install_config(
     game_root: &Path,
+    plugins_dir: &Path,
     manifest: &mut UnityManifest,
     source_lang: &str,
     override_font_zh: bool,
@@ -997,7 +1086,17 @@ fn write_install_config(
     } else {
         None
     };
-    let updates = build_config_updates(source_lang, override_font_zh, gateway_url);
+    let tmp_font = if override_font_zh {
+        deploy_tmp_fallback_font(game_root, plugins_dir, Some(manifest))
+    } else {
+        None
+    };
+    let updates = build_config_updates(
+        source_lang,
+        override_font_zh,
+        tmp_font.as_deref(),
+        gateway_url,
+    );
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1101,6 +1200,7 @@ fn install_translator_with_plugins_dir(
     let override_font_zh = opts.override_font_zh.unwrap_or(false);
     write_install_config(
         &game_root,
+        plugins_dir,
         &mut manifest,
         &source_lang,
         override_font_zh,
@@ -1133,7 +1233,10 @@ pub fn update_config(
         .unwrap_or_else(|| "auto".to_string());
     let existing_override = read_ini_value(&existing_text, "Behaviour", "OverrideFont")
         .map(|value| !trim_ini_value(&value).is_empty())
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || read_ini_value(&existing_text, "Behaviour", "FallbackFontTextMeshPro")
+            .map(|value| !trim_ini_value(&value).is_empty())
+            .unwrap_or(false);
 
     let source_lang = opts
         .source_lang
@@ -1143,13 +1246,31 @@ pub fn update_config(
         .map(str::to_string)
         .unwrap_or(existing_source);
     let override_font_zh = opts.override_font_zh.unwrap_or(existing_override);
+    let mut manifest_opt = load_manifest(&game_root).ok().flatten();
+    let tmp_font = if override_font_zh {
+        deploy_tmp_fallback_font(&game_root, &unity_plugins_dir(), manifest_opt.as_mut())
+    } else {
+        None
+    };
+    if let Some(ref m) = manifest_opt {
+        let _ = save_manifest(&game_root, m);
+    }
     let updates = vec![
         ("General", "FromLanguage", source_lang),
         (
             "Behaviour",
             "OverrideFont",
-            if override_font_zh {
+            if override_font_zh && tmp_font.is_none() {
                 "Microsoft YaHei".to_string()
+            } else {
+                String::new()
+            },
+        ),
+        (
+            "Behaviour",
+            "FallbackFontTextMeshPro",
+            if override_font_zh {
+                tmp_font.unwrap_or_default()
             } else {
                 String::new()
             },

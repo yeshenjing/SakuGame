@@ -801,6 +801,71 @@ pub fn translate_live_text(
     if should_passthrough_live_text(text, &target) {
         return Ok(text.to_string());
     }
+    if text.contains('\n') {
+        let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        let raw_lines: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+        let mut out_lines: Vec<Option<String>> = vec![None; raw_lines.len()];
+        let mut pending_indices: Vec<usize> = Vec::new();
+        let mut pending_texts: Vec<String> = Vec::new();
+
+        for (i, line) in raw_lines.iter().enumerate() {
+            if line.trim().is_empty() || should_passthrough_live_text(line, &target) {
+                out_lines[i] = Some((*line).to_string());
+                continue;
+            }
+            if let Some(hit) = tm_lookup_one(db, &target, from_hint, line)? {
+                if !hit.trim().is_empty() && hit.trim() != line.trim() {
+                    out_lines[i] = Some(hit);
+                    continue;
+                }
+            }
+            pending_indices.push(i);
+            pending_texts.push((*line).to_string());
+        }
+
+        if !pending_texts.is_empty() {
+            let mut live_cfg = cfg.clone();
+            live_cfg.target_lang = target.clone();
+            live_cfg.batch_size = pending_texts.len().max(1);
+            let detected = detect_text_lang(text, from_hint);
+            live_cfg.source_lang = if detected != "auto" {
+                detected.to_string()
+            } else {
+                normalize_lang_hint(from_hint).unwrap_or("auto").to_string()
+            };
+            let client = client_for(db, &live_cfg)?;
+            let response = if live_cfg.provider == "free" {
+                request_free_translations(&client, &live_cfg, &pending_texts)?
+            } else {
+                request_translations_adaptive(&client, &live_cfg, &pending_texts)?
+            };
+            let mut new_pairs: Vec<(String, String)> = Vec::new();
+            for (batch_pos, orig_idx) in pending_indices.into_iter().enumerate() {
+                let src = &pending_texts[batch_pos];
+                let dst = response
+                    .get(&batch_pos.to_string())
+                    .cloned()
+                    .unwrap_or_default();
+                if !dst.trim().is_empty() && dst.trim() != src.trim() {
+                    new_pairs.push((src.clone(), dst.clone()));
+                    out_lines[orig_idx] = Some(dst);
+                } else {
+                    out_lines[orig_idx] = Some(src.clone());
+                }
+            }
+            if !new_pairs.is_empty() {
+                let _ = tm_store_pairs_with_hint(db, &target, &live_cfg.source_lang, &new_pairs);
+            }
+        }
+
+        let joined = out_lines
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| v.unwrap_or_else(|| raw_lines[i].to_string()))
+            .collect::<Vec<_>>()
+            .join(eol);
+        return Ok(joined);
+    }
     if let Some(hit) = tm_lookup_one(db, &target, from_hint, text)? {
         if !hit.trim().is_empty() && hit.trim() != text.trim() {
             return Ok(hit);
