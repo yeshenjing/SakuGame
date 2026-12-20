@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::alter;
@@ -1833,6 +1834,245 @@ fn run_single_scan(
         Err(e) => finish_failed(&app, &db, repository_id, job_id, &e.to_string()),
     }
     release_job(&slot, job_id);
+}
+
+// ---------------------------------------------------------------------------
+// 快速增量扫描：只读仓库根 1 级目录，处理新增 / 恢复 / 缺失，跳过已有 ok 档案
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct QuickScanSummary {
+    pub scanned_repos: u32,
+    pub added: u32,
+    pub restored: u32,
+    pub marked_missing: u32,
+    pub covers_extracted: u32,
+    pub added_names: Vec<String>,
+    pub elapsed_ms: u64,
+}
+
+#[tauri::command]
+pub async fn quick_scan_new_games(
+    state: State<'_, AppState>,
+    repository_id: Option<i64>,
+) -> AppResult<QuickScanSummary> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || quick_scan_new_games_impl(&db, repository_id))
+        .await
+        .map_err(|e| AppError::Internal(format!("快速增量扫描失败：{e}")))?
+}
+
+/// 相对路径归一化键：`\` → `/` 并转小写（与 `games.relative_path` 索引口径一致）
+fn quick_scan_rel_key(rel: &str) -> String {
+    rel.replace('\\', "/").to_ascii_lowercase()
+}
+
+/// 判断是否为符号链接 / junction（与 scanner 内部口径一致，顶层目录不跟随）
+fn is_reparse_meta(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn quick_scan_new_games_impl(
+    db: &Db,
+    repository_id: Option<i64>,
+) -> AppResult<QuickScanSummary> {
+    let started = Instant::now();
+    let mut summary = QuickScanSummary::default();
+
+    // 目标仓库列表：指定仓库只查该仓库，否则全部仓库
+    let repo_ids: Vec<i64> = db.with(|conn| -> AppResult<Vec<i64>> {
+        if let Some(id) = repository_id {
+            let mut stmt = conn.prepare("SELECT id FROM repositories WHERE id=?1 ORDER BY id")?;
+            let rows = stmt
+                .query_map(params![id], |r| r.get(0))?
+                .filter_map(|r| r.ok())
+                .collect();
+            Ok(rows)
+        } else {
+            let mut stmt = conn.prepare("SELECT id FROM repositories ORDER BY id")?;
+            let rows = stmt
+                .query_map([], |r| r.get(0))?
+                .filter_map(|r| r.ok())
+                .collect();
+            Ok(rows)
+        }
+    })?;
+
+    for repo_id in repo_ids {
+        // 复用现有仓库根解析：根目录当前不可达则跳过该仓库
+        let root = match resolve_repository(db, repo_id) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        let config = load_scan_config(db);
+
+        // 只读仓库根 1 级直接子目录（跳过非目录 / 符号链接 / 系统目录 / 入库临时目录）
+        let read = std::fs::read_dir(scanner::extend_path(Path::new(&root)));
+        let entries = match read {
+            Ok(it) => it,
+            Err(_) => continue,
+        };
+        let mut disk_dirs: Vec<(String, String)> = Vec::new();
+        let mut disk_lower: HashSet<String> = HashSet::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_dir() || is_reparse_meta(&meta) {
+                continue;
+            }
+            if config.is_root_excluded(&name) || scanner::is_archive_staging_dir(&name) {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            if disk_lower.insert(lower.clone()) {
+                disk_dirs.push((name, lower));
+            }
+        }
+        summary.scanned_repos += 1;
+
+        // 该仓库被拉黑的 game 档案（大小写不敏感跳过）
+        let blocked: HashSet<String> = db.with(|conn| -> AppResult<HashSet<String>> {
+            let mut stmt = conn.prepare(
+                "SELECT relative_path FROM blocklist WHERE repository_id=?1 AND kind='game'",
+            )?;
+            let rows = stmt
+                .query_map(params![repo_id], |r| r.get::<_, String>(0))?
+                .filter_map(|r| r.ok())
+                .map(|p| quick_scan_rel_key(&p))
+                .collect();
+            Ok(rows)
+        })?;
+
+        // 该仓库已有 games 索引：(id, relative_path, status)，按归一化路径建映射
+        let existing_rows: Vec<(i64, String, String)> =
+            db.with(|conn| -> AppResult<Vec<(i64, String, String)>> {
+                let mut stmt = conn.prepare(
+                    "SELECT id, relative_path, status FROM games WHERE repository_id=?1",
+                )?;
+                let rows = stmt
+                    .query_map(params![repo_id], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?
+                    .filter_map(|r| r.ok())
+                    .collect();
+                Ok(rows)
+            })?;
+        let mut existing_index: HashMap<String, (i64, String, String)> = HashMap::new();
+        for row in &existing_rows {
+            existing_index.insert(quick_scan_rel_key(&row.1), row.clone());
+        }
+
+        let mut newly_added_ids: Vec<i64> = Vec::new();
+
+        for (name, lower) in &disk_dirs {
+            if blocked.contains(lower) {
+                continue;
+            }
+            match existing_index.get(lower) {
+                // 情况 A：数据库不存在 → 新增游戏，走与全量扫描一致的落库逻辑
+                None => {
+                    let (entry, _warnings) =
+                        scanner::scan_one_game(Path::new(&root), name, &config);
+                    let outcome = store::apply_report(
+                        db,
+                        repo_id,
+                        std::slice::from_ref(&entry),
+                        false,
+                    )?;
+                    let new_game_id: Option<i64> =
+                        db.with(|conn| -> AppResult<Option<i64>> {
+                            Ok(conn
+                                .query_row(
+                                    "SELECT id FROM games WHERE repository_id=?1 AND relative_path=?2",
+                                    params![repo_id, entry.relative_path],
+                                    |r| r.get(0),
+                                )
+                                .optional()?)
+                        })?;
+                    if outcome.added > 0 {
+                        summary.added += 1;
+                        if summary.added_names.len() < 10 {
+                            summary.added_names.push(name.clone());
+                        }
+                    }
+                    if let Some(gid) = new_game_id {
+                        newly_added_ids.push(gid);
+                    }
+                }
+                // 情况 B：数据库存在但 missing → 重新出现，刷新版本并恢复为 ok
+                Some((game_id, db_rel, status)) if status == "missing" => {
+                    let (entry, _warnings) =
+                        scanner::scan_one_game(Path::new(&root), db_rel, &config);
+                    store::apply_single(db, *game_id, &entry)?;
+                    summary.restored += 1;
+                }
+                // 情况 C：数据库存在且 ok → 直接跳过，绝不递归扫描老游戏目录
+                Some(_) => {}
+            }
+        }
+
+        // 已消失的顶层 ok 档案 → 标记 missing（与 store::mark_missing_games 口径一致）
+        let now = Db::now();
+        let mut missing_ids: Vec<i64> = Vec::new();
+        for (game_id, rel, status) in &existing_rows {
+            if status != "ok" {
+                continue;
+            }
+            let norm = quick_scan_rel_key(rel);
+            // 仅顶层单段路径参与判定
+            if norm.is_empty() || norm.contains('/') {
+                continue;
+            }
+            if blocked.contains(&norm) {
+                continue;
+            }
+            if !disk_lower.contains(&norm) {
+                missing_ids.push(*game_id);
+            }
+        }
+        if !missing_ids.is_empty() {
+            db.with_mut(|conn| -> AppResult<()> {
+                let tx = conn.transaction()?;
+                for gid in &missing_ids {
+                    tx.execute(
+                        "UPDATE games SET status='missing', updated_at=?1 WHERE id=?2 AND status='ok'",
+                        params![now, gid],
+                    )?;
+                    tx.execute(
+                        "UPDATE game_versions SET status='missing', updated_at=?1
+                         WHERE game_id=?2 AND status='ok' AND source != 'manual'",
+                        params![now, gid],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
+            })?;
+            summary.marked_missing += missing_ids.len() as u32;
+        }
+
+        // 新入库游戏：复用现有单游戏本地素材提取，失败不阻断入库
+        for game_id in newly_added_ids {
+            if let Ok(outcome) = extract_game_local_art_core(db, game_id, false, 0, true) {
+                if outcome.result.cover_updated {
+                    summary.covers_extracted += 1;
+                }
+            }
+        }
+    }
+
+    summary.elapsed_ms = started.elapsed().as_millis() as u64;
+    Ok(summary)
 }
 
 // ---------------------------------------------------------------------------
@@ -10259,6 +10499,117 @@ mod tests {
             })
             .unwrap();
         assert_eq!(n, 0, "被拦截时不得产生 archive 任务行");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quick_scan_adds_new_marks_missing_and_restores_without_rescanning_ok() {
+        let (db, dir) = temp_db("quick_scan");
+        let root = dir.join("repo");
+        for name in ["OldGame", "GoneGame"] {
+            let g = root.join(name);
+            std::fs::create_dir_all(&g).unwrap();
+            std::fs::write(g.join("game.exe"), b"exe").unwrap();
+        }
+        let repo_id = seed_repository(&db, "hdd", &root.to_string_lossy());
+        let config = load_scan_config(&db);
+        let initial: Vec<_> = ["OldGame", "GoneGame"]
+            .iter()
+            .map(|n| scanner::scan_one_game(&root, n, &config).0)
+            .collect();
+        store::apply_report(&db, repo_id, &initial, false).unwrap();
+
+        // 给已有 ok 档案打哨兵时间，用于验证快速扫描不会重扫它们
+        db.with(|c| -> AppResult<()> {
+            c.execute("UPDATE games SET updated_at='sentinel'", [])?;
+            c.execute("UPDATE game_versions SET updated_at='sentinel'", [])?;
+            Ok(())
+        })
+        .unwrap();
+
+        let query_game_status = |rel: &str| -> String {
+            db.with(|c| {
+                Ok(c.query_row(
+                    "SELECT status FROM games WHERE relative_path=?1",
+                    params![rel],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap()
+        };
+
+        // 删 GoneGame、加 NewGame
+        std::fs::remove_dir_all(root.join("GoneGame")).unwrap();
+        let new_game = root.join("NewGame");
+        std::fs::create_dir_all(&new_game).unwrap();
+        std::fs::write(new_game.join("game.exe"), b"exe").unwrap();
+
+        let summary = quick_scan_new_games_impl(&db, Some(repo_id)).unwrap();
+        assert_eq!(summary.scanned_repos, 1);
+        assert_eq!(summary.added, 1);
+        assert_eq!(summary.restored, 0);
+        assert_eq!(summary.marked_missing, 1);
+        assert_eq!(summary.added_names, vec!["NewGame".to_string()]);
+
+        // 已有 ok 档案未被重扫（哨兵时间不变）
+        let old_updated: String = db
+            .with(|c| {
+                Ok(c.query_row(
+                    "SELECT updated_at FROM games WHERE relative_path='OldGame'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(old_updated, "sentinel");
+        let old_version_updated: String = db
+            .with(|c| {
+                Ok(c.query_row(
+                    "SELECT v.updated_at FROM game_versions v JOIN games g ON g.id=v.game_id
+                     WHERE g.relative_path='OldGame'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(old_version_updated, "sentinel");
+
+        // 被删目录标 missing；新目录已入库且有版本
+        assert_eq!(query_game_status("GoneGame"), "missing");
+        assert_eq!(query_game_status("NewGame"), "ok");
+        let new_versions: i64 = db
+            .with(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM game_versions v JOIN games g ON g.id=v.game_id
+                     WHERE g.relative_path='NewGame'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(new_versions, 1);
+
+        // 重新放回 GoneGame → 恢复 ok
+        let gone = root.join("GoneGame");
+        std::fs::create_dir_all(&gone).unwrap();
+        std::fs::write(gone.join("game.exe"), b"exe").unwrap();
+        let summary2 = quick_scan_new_games_impl(&db, Some(repo_id)).unwrap();
+        assert_eq!(summary2.added, 0);
+        assert_eq!(summary2.restored, 1);
+        assert_eq!(summary2.marked_missing, 0);
+        assert_eq!(query_game_status("GoneGame"), "ok");
+
+        // OldGame 仍未被重扫
+        let old_updated2: String = db
+            .with(|c| {
+                Ok(c.query_row(
+                    "SELECT updated_at FROM games WHERE relative_path='OldGame'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(old_updated2, "sentinel");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

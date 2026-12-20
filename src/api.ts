@@ -50,6 +50,7 @@ import type {
   PlayStateEvent,
   PluginInfo,
   PluginPythonStatus,
+  QuickScanSummary,
   RecommendFilter,
   RecommendMode,
   RecommendPoolCount,
@@ -186,6 +187,8 @@ export const api = {
   resumeScan: () => invoke<void>("resume_scan"),
   cancelScan: () => invoke<void>("cancel_scan"),
   scanStatus: () => invoke<ScanProgress | null>("scan_status"),
+  quickScanNewGames: (repositoryId?: number | null) =>
+    invoke<QuickScanSummary>("quick_scan_new_games", { repositoryId: repositoryId ?? null }),
 
   // ---- 缓存池（v2）----
   getCacheConfig: () => invoke<[CacheConfig, CacheUsage]>("get_cache_config"),

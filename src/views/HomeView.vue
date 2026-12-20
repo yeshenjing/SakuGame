@@ -263,6 +263,35 @@ const contextMenuY = ref(0);
 const customTags = ref<TagItem[]>([]);
 const localArtOpen = ref(false);
 const quickDrawOpen = ref(false);
+const quickScanning = ref(false);
+
+/** 1 秒快速增量扫描：仅扫描新增 / 移除的游戏目录，跳过已有游戏 */
+async function onQuickScanNew() {
+  if (quickScanning.value) return;
+  quickScanning.value = true;
+  try {
+    const res = await api.quickScanNewGames(null);
+    const changed = res.added > 0 || res.restored > 0 || res.marked_missing > 0;
+    if (changed) {
+      emit("refreshGames");
+      emit("collectionsChanged");
+    }
+    if (!changed) {
+      emit("toast", `已是最新，未发现新增或移除的游戏（${res.elapsed_ms} ms）`);
+      return;
+    }
+    let text = `新增 ${res.added} 款游戏`;
+    if (res.covers_extracted > 0) text += `，自动提取 ${res.covers_extracted} 张封面`;
+    if (res.restored > 0) text += `，恢复 ${res.restored} 款`;
+    if (res.marked_missing > 0) text += `，缺失 ${res.marked_missing} 款`;
+    text += `（${res.elapsed_ms} ms）`;
+    emit("toast", text);
+  } catch (e) {
+    emit("toast", errorText(e), true);
+  } finally {
+    quickScanning.value = false;
+  }
+}
 
 function onCardContextMenu(payload: { game: GameRow; x: number; y: number }) {
   contextMenuGame.value = payload.game;
@@ -316,6 +345,8 @@ onUnmounted(() => {
       @collections-changed="emit('collectionsChanged')"
       @open-local-art-batch="localArtOpen = true"
       @open-quick-draw="quickDrawOpen = true"
+      :quick-scanning="quickScanning"
+      @quick-scan="onQuickScanNew"
     >
       <HomeSearchBar />
     </HomeFilterPanel>

@@ -18,6 +18,7 @@ import type {
   PluginInfo,
   PluginPythonStatus,
   PluginSettingDef,
+  QuickScanSummary,
   RepositoryRow,
   RtpItemStatus,
   RuntimeEnvStatus,
@@ -487,6 +488,7 @@ const progress = ref<ScanProgress | null>(null);
 const version = ref("");
 const showForm = ref(false);
 const busy = ref(false);
+const quickScanBusy = ref(false);
 const missingDialogRepo = ref<{ id: number; name: string } | null>(null);
 
 // ---- v0.7.0 v2：Git 版本更新检测（关于页手动检查）----
@@ -709,6 +711,34 @@ async function scan(repo: RepositoryRow) {
     emit("toast", errorText(e), true);
   } finally {
     busy.value = false;
+  }
+}
+
+function quickScanToast(res: QuickScanSummary): string {
+  const changed = res.added > 0 || res.restored > 0 || res.marked_missing > 0;
+  if (!changed) return `已是最新，未发现新增或移除的游戏（${res.elapsed_ms} ms）`;
+  let text = `新增 ${res.added} 款游戏`;
+  if (res.covers_extracted > 0) text += `，自动提取 ${res.covers_extracted} 张封面`;
+  if (res.restored > 0) text += `，恢复 ${res.restored} 款`;
+  if (res.marked_missing > 0) text += `，缺失 ${res.marked_missing} 款`;
+  text += `（${res.elapsed_ms} ms）`;
+  return text;
+}
+
+async function quickScan(repo: RepositoryRow) {
+  if (quickScanBusy.value) return;
+  quickScanBusy.value = true;
+  try {
+    const res = await api.quickScanNewGames(repo.id);
+    await loadRepos();
+    if (res.added > 0 || res.restored > 0 || res.marked_missing > 0) {
+      emit("changed");
+    }
+    emit("toast", quickScanToast(res));
+  } catch (e) {
+    emit("toast", errorText(e), true);
+  } finally {
+    quickScanBusy.value = false;
   }
 }
 
@@ -1634,7 +1664,20 @@ onUnmounted(() => {
               </span>
             </div>
             <div style="display: flex; gap: 6px">
-              <button :disabled="scanning || busy" @click="scan(r)">扫描</button>
+              <button
+                :disabled="scanning || busy"
+                title="全量重新扫描该仓库全部游戏与文件体积"
+                @click="scan(r)"
+              >
+                扫描
+              </button>
+              <button
+                :disabled="scanning || busy || quickScanBusy"
+                title="仅快速扫描新放入或已删除的游戏目录，跳过已有游戏（通常 <1 秒）"
+                @click="quickScan(r)"
+              >
+                ⚡ 扫新增
+              </button>
               <button @click="checkRepo(r)">检测</button>
               <button :disabled="scanning || busy" @click="startEdit(r)">编辑</button>
               <button class="danger" :disabled="scanning" @click="removeRepo(r)">删除</button>

@@ -58,6 +58,8 @@ const props = defineProps<{
   collections: CollectionRow[];
   /** v0.5.0：当前次级范围（判断是否收藏夹视图，控制「移出当前收藏夹」） */
   scope: HomeScope;
+  /** 1 秒快速增量扫描进行中 */
+  quickScanning?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -68,6 +70,8 @@ const emit = defineEmits<{
   openLocalArtBatch: [];
   /** 打开随机抽 3 款弹窗 */
   openQuickDraw: [];
+  /** 触发 1 秒快速增量扫描 */
+  quickScan: [];
 }>();
 
 // ---------------------------------------------------------------------------
@@ -444,6 +448,15 @@ onUnmounted(() => {
         <span v-if="missingRealCoverCount > 0" class="filter-count-dot">
           {{ missingRealCoverCount }}
         </span>
+      </button>
+      <button
+        type="button"
+        class="filter-trigger-btn quick-scan-btn"
+        title="仅快速扫描新放入或已删除的游戏目录，跳过已有游戏（通常 <1 秒）"
+        :disabled="quickScanning"
+        @click="emit('quickScan')"
+      >
+        <span>{{ quickScanning ? "扫描中…" : "⚡ 扫描新增" }}</span>
       </button>
       <HomeSortControl />
       <button

@@ -161,6 +161,7 @@ pub fn run() {
             commands::resume_scan,
             commands::cancel_scan,
             commands::scan_status,
+            commands::quick_scan_new_games,
             commands::get_cache_config,
             commands::set_cache_config,
             commands::get_cache_usage,

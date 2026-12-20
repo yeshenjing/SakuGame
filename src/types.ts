@@ -305,6 +305,17 @@ export interface ScanSummary {
   scope: ScanScope;
 }
 
+/** 1 秒快速增量扫描（仅扫描新增 / 移除的游戏目录，跳过已有游戏） */
+export interface QuickScanSummary {
+  scanned_repos: number;
+  added: number;
+  restored: number;
+  marked_missing: number;
+  covers_extracted: number;
+  added_names: string[];
+  elapsed_ms: number;
+}
+
 export interface AppErrorPayload {
   kind: string;
   message: string;
