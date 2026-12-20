@@ -596,6 +596,14 @@
       }
     }
 
+    if (window.Window_Help && Window_Help.prototype.setText) {
+      var origHelpSetText = Window_Help.prototype.setText;
+      Window_Help.prototype.setText = function (text) {
+        if (typeof text === "string") text = trText(text);
+        return origHelpSetText.call(this, text);
+      };
+    }
+
     if (window.Window_BattleLog && Window_BattleLog.prototype.addText) {
       var origBattleLogAdd = Window_BattleLog.prototype.addText;
       Window_BattleLog.prototype.addText = function (text) {

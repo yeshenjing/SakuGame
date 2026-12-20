@@ -1295,20 +1295,39 @@ fn extract_commands(
     let Some(commands) = list.as_array() else {
         return;
     };
+    let mut in_choice_help = false;
     for (index, command) in commands.iter().enumerate() {
         let code = command
             .get("code")
             .and_then(Value::as_i64)
             .unwrap_or(-1);
         let Some(parameters) = command.get("parameters").and_then(Value::as_array) else {
+            in_choice_help = false;
             continue;
         };
         let command_base = format!("{list_base}/{index}");
+        if code != 408 {
+            in_choice_help = false;
+        }
         match code {
             // RPG Maker MV/MZ: parameters[0] is faceName (image filename) and must
             // NEVER be translated. Only MZ has speakerName at parameters[4].
             101 => add_command_param(out, file, &command_base, parameters, 4, "speaker"),
             401 | 405 => add_command_param(out, file, &command_base, parameters, 0, "dialogue"),
+            // MPP_ChoiceEX 等选项扩展插件：code=108 为固定标签（不可翻译），紧随的 code=408 为选项说明文本。
+            108 => {
+                if let Some(tag) = parameters.get(0).and_then(Value::as_str).map(str::trim) {
+                    if tag == "選択肢ヘルプ"
+                        || tag.eq_ignore_ascii_case("choiceHelp")
+                        || tag.eq_ignore_ascii_case("choice_help")
+                    {
+                        in_choice_help = true;
+                    }
+                }
+            }
+            408 if in_choice_help => {
+                add_command_param(out, file, &command_base, parameters, 0, "choice_help");
+            }
             102 => {
                 if let Some(choices) = parameters.get(0).and_then(Value::as_array) {
                     for (choice_index, choice) in choices.iter().enumerate() {
@@ -3514,7 +3533,12 @@ mod tests {
             r#"{"displayName":"Map Display","events":[null,{"id":1,"pages":[{"list":[
                 {"code":101,"indent":0,"parameters":["Actor1_Face",0,0,2,"SpeakerAlice"]},
                 {"code":401,"indent":0,"parameters":["Hello world!"]},
-                {"code":102,"indent":0,"parameters":[["Yes","No"],1,0,2,0]}
+                {"code":102,"indent":0,"parameters":[["Yes","No"],1,0,2,0]},
+                {"code":402,"indent":0,"parameters":[0,"Yes"]},
+                {"code":108,"indent":1,"parameters":["選択肢ヘルプ"]},
+                {"code":408,"indent":1,"parameters":["リリーの為なら愛人にだって……"]},
+                {"code":108,"indent":1,"parameters":["普通注释不应提取"]},
+                {"code":408,"indent":1,"parameters":["普通注释续行不应提取"]}
             ]}]}]}"#,
         )
         .unwrap();
@@ -3530,6 +3554,14 @@ mod tests {
         let entries = extract_entries(&root, &engine, &backup).unwrap();
         assert!(entries.iter().any(|entry| {
             entry.file == "System.json" && entry.pointer == "/gameTitle" && entry.source == "Test Game"
+        }));
+        assert!(entries.iter().any(|entry| {
+            entry.file == "Map001.json"
+                && entry.kind == "choice_help"
+                && entry.source == "リリーの為なら愛人にだって……"
+        }));
+        assert!(!entries.iter().any(|entry| {
+            entry.source == "選択肢ヘルプ" || entry.source.contains("普通注释")
         }));
         assert!(entries.iter().any(|entry| {
             entry.file == "Map001.json"
