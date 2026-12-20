@@ -315,6 +315,10 @@ pub fn model_args_for_lang(lang: &str) -> Vec<String> {
         format!("--rec={}", files.rec),
         format!("--keys={}", files.keys),
         "--ensureAscii=0".to_string(),
+        "--padding=80".to_string(),
+        "--unClipRatio=2.0".to_string(),
+        "--doAngle=0".to_string(),
+        "--maxSideLen=2048".to_string(),
     ]
 }
 
