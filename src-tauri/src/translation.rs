@@ -547,8 +547,27 @@ fn looks_like_chinese(text: &str) -> bool {
     has_cjk && !has_significant_latin(text)
 }
 
+/// 简体中文专用字（日文新字体、繁体与韩文汉字中均不使用的写法）。
+/// 用于在源语言已明确为日/韩时，区分「已是中文」与「纯汉字的日文词」（如 `設定`、`体験版`）。
+const SIMPLIFIED_ONLY_CHARS: &str = "们这么吗呢吧啊哪谁怎样你她很啦嗯哦谢\
+    时对为个还进过让给门问间东车长见现电页题义书买卖认识请读语误讲记论边达运选\
+    处备复头实层岁带帮广应开张强归总战户护报择换击无极欢气汉灭热爱环确离种积称\
+    笔类级纪约线练组织终经结络统续绝编罗习获档设说话产亲仅从仓优伤传债关兴养军\
+    农决况净减则刚创删别剧剑劝办务动势华协单卫厅历压发变听员园围图圆圣场坏块坚\
+    执扩扫扬继载帧显质乐键标屏难简钱银铁锁轮输转软连迟递适遗邮释针钟错阵阴陆\
+    险随隐韩顺须顿领频额风飞馆马驱验鱼鸟鸡麦龙齐";
+
+fn has_simplified_only_char(text: &str) -> bool {
+    text.chars().any(|ch| SIMPLIFIED_ONLY_CHARS.contains(ch))
+}
+
 /// 判断实时翻译请求是否可以原样透传（无需机翻）。
 pub fn should_passthrough_live_text(text: &str, target_lang: &str) -> bool {
+    should_passthrough_live_text_hinted(text, target_lang, "auto")
+}
+
+/// 带源语言提示的透传判断：源语言明确为日/韩时，纯汉字文本仅在含简体专用字时才视为中文。
+pub fn should_passthrough_live_text_hinted(text: &str, target_lang: &str, from_hint: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return true;
@@ -562,7 +581,8 @@ pub fn should_passthrough_live_text(text: &str, target_lang: &str) -> bool {
     }
     let target = target_lang.trim().to_ascii_lowercase().replace('_', "-");
     if matches!(target.as_str(), "zh-cn" | "zh-hans") && looks_like_chinese(trimmed) {
-        return true;
+        let cjk_source = matches!(normalize_lang_hint(from_hint), Some("ja" | "ko"));
+        return !cjk_source || has_simplified_only_char(trimmed);
     }
     false
 }
@@ -798,7 +818,7 @@ pub fn translate_live_text(
     } else {
         to_lang.trim().to_string()
     };
-    if should_passthrough_live_text(text, &target) {
+    if should_passthrough_live_text_hinted(text, &target, from_hint) {
         return Ok(text.to_string());
     }
     if text.contains('\n') {
@@ -809,7 +829,7 @@ pub fn translate_live_text(
         let mut pending_texts: Vec<String> = Vec::new();
 
         for (i, line) in raw_lines.iter().enumerate() {
-            if line.trim().is_empty() || should_passthrough_live_text(line, &target) {
+            if line.trim().is_empty() || should_passthrough_live_text_hinted(line, &target, from_hint) {
                 out_lines[i] = Some((*line).to_string());
                 continue;
             }
@@ -4008,6 +4028,29 @@ mod tests {
             "zh-CN"
         ));
         assert!(!should_passthrough_live_text("你好", "en"));
+    }
+
+    #[test]
+    fn kanji_only_japanese_is_translated_when_source_is_japanese() {
+        // 纯汉字日文词：源语言为 ja 时必须送翻，不得误判为中文透传。
+        for text in ["体験版0.0.3", "設定", "開始", "戦闘開始", "魔法使"] {
+            assert!(
+                !should_passthrough_live_text_hinted(text, "zh-CN", "ja"),
+                "expected translation for {text:?}"
+            );
+        }
+        // 含简体专用字的文本即使源语言为 ja 也视为已译中文。
+        for text in ["存档1", "获得", "这是一段已经翻译好的中文。", "继续游戏"] {
+            assert!(
+                should_passthrough_live_text_hinted(text, "zh-CN", "ja"),
+                "expected passthrough for {text:?}"
+            );
+        }
+        // auto / en 提示保持原有宽松判定，避免误伤中文游戏。
+        assert!(should_passthrough_live_text_hinted("設定", "zh-CN", "auto"));
+        assert!(should_passthrough_live_text_hinted("設定", "zh-CN", "en"));
+        // 数字/版本号等无论提示如何都透传。
+        assert!(should_passthrough_live_text_hinted("v1.0.2", "zh-CN", "ja"));
     }
 
     #[test]

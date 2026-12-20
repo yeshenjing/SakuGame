@@ -29,7 +29,7 @@ function guessDefaultSourceLang(title: string, root: string): string {
   if (/[\u3040-\u30ff]|\b(RJ|VJ|BJ)\d{5,}/i.test(sample)) return "ja";
   if (/[\uac00-\ud7af]/.test(sample)) return "ko";
   if (/[\u0400-\u04ff]/.test(sample)) return "ru";
-  if (/^[ -~]+$/.test(title.trim()) && /[a-zA-Z]{3,}/.test(title)) return "en";
+  // 纯 ASCII 目录名在同人游戏库里大多仍是日文游戏，统一默认 ja，英文游戏由用户手动切换。
   return "ja";
 }
 
