@@ -109,21 +109,21 @@ struct PackDef {
 static PLUGIN_PACKS: &[PackDef] = &[
     PackDef {
         id: "bepinex5-mono-x64",
-        label: "BepInEx 5.4.23.2 (Mono x64)",
+        label: "BepInEx 5.4.23.6 (Mono x64 · 支持 Unity 6)",
         runtime: "mono",
         arch: "x64",
         kind: "bepinex",
         filename: "BepInEx_win_x64_5.4.23.2.zip",
-        download_url: "https://github.com/BepInEx/BepInEx/releases/download/v5.4.23.2/BepInEx_win_x64_5.4.23.2.zip",
+        download_url: "https://github.com/BepInEx/BepInEx/releases/download/v5.4.23.6/BepInEx_win_x64_5.4.23.6.zip",
     },
     PackDef {
         id: "bepinex5-mono-x86",
-        label: "BepInEx 5.4.23.2 (Mono x86)",
+        label: "BepInEx 5.4.23.6 (Mono x86 · 支持 Unity 6)",
         runtime: "mono",
         arch: "x86",
         kind: "bepinex",
         filename: "BepInEx_win_x86_5.4.23.2.zip",
-        download_url: "https://github.com/BepInEx/BepInEx/releases/download/v5.4.23.2/BepInEx_win_x86_5.4.23.2.zip",
+        download_url: "https://github.com/BepInEx/BepInEx/releases/download/v5.4.23.6/BepInEx_win_x86_5.4.23.6.zip",
     },
     PackDef {
         id: "bepinex6-il2cpp-x64",
@@ -145,21 +145,21 @@ static PLUGIN_PACKS: &[PackDef] = &[
     },
     PackDef {
         id: "xunity-mono",
-        label: "XUnity.AutoTranslator 5.4.5 (Mono / BepInEx 5)",
+        label: "XUnity.AutoTranslator 5.6.4 (Mono / BepInEx 5)",
         runtime: "mono",
         arch: "any",
         kind: "xunity",
         filename: "XUnity.AutoTranslator-BepInEx-5.4.5.zip",
-        download_url: "https://github.com/bbepis/XUnity.AutoTranslator/releases/download/v5.4.5/XUnity.AutoTranslator-BepInEx-5.4.5.zip",
+        download_url: "https://github.com/bbepis/XUnity.AutoTranslator/releases/download/v5.6.4/XUnity.AutoTranslator-BepInEx-5.6.4.zip",
     },
     PackDef {
         id: "xunity-il2cpp",
-        label: "XUnity.AutoTranslator 5.4.5 (IL2CPP / BepInEx 6)",
+        label: "XUnity.AutoTranslator 5.6.4 (IL2CPP / BepInEx 6)",
         runtime: "il2cpp",
         arch: "any",
         kind: "xunity",
         filename: "XUnity.AutoTranslator-BepInEx-IL2CPP-5.4.5.zip",
-        download_url: "https://github.com/bbepis/XUnity.AutoTranslator/releases/download/v5.4.5/XUnity.AutoTranslator-BepInEx-IL2CPP-5.4.5.zip",
+        download_url: "https://github.com/bbepis/XUnity.AutoTranslator/releases/download/v5.6.4/XUnity.AutoTranslator-BepInEx-IL2CPP-5.6.4.zip",
     },
 ];
 
