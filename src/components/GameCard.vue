@@ -26,7 +26,6 @@ const emit = defineEmits<{
 }>();
 
 const tagsBoxEl = ref<HTMLElement | null>(null);
-const imgFailed = ref(false);
 
 const missing = computed(() => props.game.status === "missing");
 const badge = computed(() => (props.game.game_code ? props.game.game_code : null));
@@ -59,21 +58,27 @@ const playStatusInfo = computed(() => {
   return PLAY_STATUS_OPTIONS.find((option) => option.value === status) ?? null;
 });
 
+const failedSrcs = ref<Set<string>>(new Set());
+
 const coverSrc = computed(() => {
   const path = props.game.meta_cover_path || props.game.cover_path;
-  if (!path || imgFailed.value) return null;
+  if (!path) return null;
   const base = convertFileSrc(path);
-  return props.game.updated_at
+  const url = props.game.updated_at
     ? `${base}?v=${encodeURIComponent(props.game.updated_at)}`
     : base;
+  return failedSrcs.value.has(url) ? null : url;
 });
 
-/** 封面预览序列：[主封面, ...元数据样本图] */
+/** 封面预览序列：[主封面, ...元数据样本图]（自动过滤加载失败项，避免卡裂图） */
 const previewImages = computed(() => {
   const list: string[] = [];
   if (coverSrc.value) list.push(coverSrc.value);
   for (const path of props.game.meta_samples ?? []) {
-    if (path && path.trim()) list.push(convertFileSrc(path));
+    if (path && path.trim()) {
+      const url = convertFileSrc(path);
+      if (!failedSrcs.value.has(url)) list.push(url);
+    }
   }
   return list;
 });
@@ -101,11 +106,13 @@ function onCoverMouseLeave() {
 }
 
 function onCoverImageError() {
-  if (previewIndex.value === 0) {
-    imgFailed.value = true;
-  } else {
-    previewIndex.value = 0;
+  const cur = displayedCover.value;
+  if (cur && !failedSrcs.value.has(cur)) {
+    const next = new Set(failedSrcs.value);
+    next.add(cur);
+    failedSrcs.value = next;
   }
+  previewIndex.value = 0;
 }
 
 watch(
@@ -117,7 +124,7 @@ watch(
     props.game.meta_samples,
   ],
   () => {
-    imgFailed.value = false;
+    failedSrcs.value = new Set();
     previewIndex.value = 0;
   },
 );
