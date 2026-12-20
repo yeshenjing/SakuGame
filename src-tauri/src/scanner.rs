@@ -208,7 +208,7 @@ impl ScanConfig {
     }
 
     /// 仓库根级目录排除（系统 / 回收站 / 索引目录）
-    fn is_root_excluded(&self, name: &str) -> bool {
+    pub fn is_root_excluded(&self, name: &str) -> bool {
         let lower = name.to_lowercase();
         self.root_excluded_dirs.iter().any(|p| {
             let p = p.to_lowercase();
