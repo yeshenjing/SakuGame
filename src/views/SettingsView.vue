@@ -14,6 +14,7 @@ import type {
   BlocklistRow,
   CacheUsage,
   NewRepository,
+  OcrEngineStatus,
   PluginInfo,
   PluginPythonStatus,
   PluginSettingDef,
@@ -79,13 +80,57 @@ async function loadRuntimeEnv(notifyError = true) {
   }
 }
 
+// ---- 便携离线 OCR 悬浮翻译引擎（RapidOCR-json） ----
+const ocrEngine = ref<OcrEngineStatus | null>(null);
+const ocrLoading = ref(false);
+
+async function loadOcrEngine(notifyError = true) {
+  if (ocrLoading.value) return;
+  ocrLoading.value = true;
+  try {
+    ocrEngine.value = await api.ocrEngineStatus();
+  } catch (e) {
+    if (notifyError) emit("toast", `OCR 引擎状态读取失败：${errorText(e)}`, true);
+  } finally {
+    ocrLoading.value = false;
+  }
+}
+
+async function openOcrOverlay() {
+  try {
+    await api.ocrOpenOverlay();
+  } catch (e) {
+    emit("toast", `打开屏幕翻译失败：${errorText(e)}`, true);
+  }
+}
+
+async function openOcrDir() {
+  const dir = ocrEngine.value?.ocr_dir;
+  if (!dir) return;
+  try {
+    await api.openInExplorer(dir, false);
+  } catch (e) {
+    emit("toast", `打开 OCR 目录失败：${errorText(e)}`, true);
+  }
+}
+
+async function openOcrDownload() {
+  const url = ocrEngine.value?.download_url;
+  if (!url) return;
+  try {
+    await openUrl(url);
+  } catch (e) {
+    emit("toast", `打开下载页失败：${errorText(e)}`, true);
+  }
+}
+
 async function enterRuntimeTab() {
   tab.value = "runtime";
-  await Promise.all([loadRuntimeEnv(), loadUnityPlugins()]);
+  await Promise.all([loadRuntimeEnv(), loadUnityPlugins(), loadOcrEngine()]);
 }
 
 async function refreshRuntimeEnv() {
-  await Promise.all([loadRuntimeEnv(), loadUnityPlugins()]);
+  await Promise.all([loadRuntimeEnv(), loadUnityPlugins(), loadOcrEngine()]);
   if (runtimeEnv.value) emit("toast", "运行环境体检已刷新");
 }
 
@@ -1354,6 +1399,83 @@ onUnmounted(() => {
             </div>
             <div v-if="unityPlugins.packs.length === 0" class="faint">
               暂无可用 Unity 插件包。
+            </div>
+          </div>
+        </template>
+      </div>
+
+      <div class="env-card unity-card">
+        <div class="unity-card-head">
+          <div>
+            <h4 class="unity-card-title">离线屏幕 OCR 翻译引擎（RapidOCR-json）</h4>
+            <div class="unity-card-desc">
+              便携离线 OCR 悬浮翻译使用 RapidOCR-json 常驻引擎，按语种在 models/ 目录加载识别模型。
+            </div>
+          </div>
+          <button
+            type="button"
+            class="sm"
+            :disabled="ocrLoading"
+            @click="loadOcrEngine()"
+          >
+            {{ ocrLoading ? "刷新中..." : "刷新状态" }}
+          </button>
+        </div>
+
+        <div v-if="!ocrEngine" class="rtp-empty">
+          {{ ocrLoading ? "正在检测 RapidOCR 引擎..." : "尚未获取 OCR 引擎状态，点击右上角「刷新状态」重试。" }}
+        </div>
+
+        <template v-else>
+          <div class="unity-gateway-row">
+            <span class="dot" :class="ocrEngine.installed ? 'ok' : 'warn'" />
+            <span>
+              引擎状态：
+              <b>{{ ocrEngine.installed ? "已就绪" : "未安装" }}</b>
+            </span>
+          </div>
+
+          <div class="unity-dir-row">
+            <span>OCR 目录：</span>
+            <code class="rtp-root-path" :title="ocrEngine.ocr_dir">
+              {{ ocrEngine.ocr_dir || "（未提供）" }}
+            </code>
+            <button
+              type="button"
+              class="sm"
+              :disabled="!ocrEngine.ocr_dir"
+              @click="openOcrDir"
+            >
+              📂 打开目录
+            </button>
+          </div>
+
+          <div class="unity-pack-row">
+            <div class="unity-pack-info">
+              <span class="unity-pack-name">可用语种</span>
+              <template v-if="ocrEngine.available_langs.length > 0">
+                <span
+                  v-for="lang in ocrEngine.available_langs"
+                  :key="lang"
+                  class="rtp-tag"
+                >
+                  {{ lang }}
+                </span>
+              </template>
+              <span v-else class="faint">未识别到语种模型（请把模型放入 models/ 目录）</span>
+            </div>
+            <div class="unity-pack-actions">
+              <button type="button" class="sm primary" @click="openOcrOverlay">
+                🔍 打开屏幕翻译
+              </button>
+              <button
+                v-if="!ocrEngine.installed && ocrEngine.download_url"
+                type="button"
+                class="sm ghost"
+                @click="openOcrDownload"
+              >
+                ⬇ 官方下载
+              </button>
             </div>
           </div>
         </template>

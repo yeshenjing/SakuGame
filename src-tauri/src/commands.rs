@@ -7472,6 +7472,93 @@ pub fn cheat_open_save_dir(
     open_dir(&app, &dir)
 }
 
+// ---------------------------------------------------------------------------
+// 便携离线 OCR 悬浮翻译
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn ocr_engine_status() -> AppResult<crate::ocr::OcrEngineStatus> {
+    Ok(crate::ocr::get_engine_status())
+}
+
+#[tauri::command]
+pub fn ocr_get_state(state: State<'_, AppState>) -> AppResult<crate::ocr::OcrStateSnapshot> {
+    Ok(state.ocr.status())
+}
+
+#[tauri::command]
+pub fn ocr_open_overlay(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<crate::ocr::OcrStateSnapshot> {
+    state.ocr.open_overlay(&app, state.db.clone())
+}
+
+#[tauri::command]
+pub fn ocr_close_overlay(app: AppHandle, state: State<'_, AppState>) -> AppResult<()> {
+    state.ocr.close_overlay(&app)
+}
+
+#[tauri::command]
+pub fn ocr_start_snip(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mode: String,
+) -> AppResult<()> {
+    state.ocr.start_snip(&app, mode)
+}
+
+#[tauri::command]
+pub fn ocr_cancel_snip(app: AppHandle, state: State<'_, AppState>) -> AppResult<()> {
+    state.ocr.cancel_snip(&app)
+}
+
+#[tauri::command]
+pub async fn ocr_submit_region(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mode: String,
+    region: crate::ocr::OcrRegion,
+) -> AppResult<crate::ocr::OcrTranslateResult> {
+    let ocr = state.ocr.clone();
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || ocr.submit_region(&app, db, mode, region))
+        .await
+        .map_err(|e| AppError::Internal(format!("屏幕选区 OCR 失败：{e}")))?
+}
+
+#[tauri::command]
+pub async fn ocr_run_once(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<crate::ocr::OcrTranslateResult> {
+    let ocr = state.ocr.clone();
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || ocr.run_once_last_region(&app, db))
+        .await
+        .map_err(|e| AppError::Internal(format!("OCR 单次识别失败：{e}")))?
+}
+
+#[tauri::command]
+pub fn ocr_set_watching(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    watching: bool,
+) -> AppResult<crate::ocr::OcrStateSnapshot> {
+    state.ocr.set_watching(&app, state.db.clone(), watching)
+}
+
+#[tauri::command]
+pub fn ocr_set_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_lang: Option<String>,
+    watch_interval_ms: Option<u64>,
+    click_through: Option<bool>,
+) -> AppResult<crate::ocr::OcrStateSnapshot> {
+    state.ocr.set_config(&app, source_lang, watch_interval_ms, click_through)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

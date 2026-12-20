@@ -13,6 +13,7 @@ pub mod local_art;
 pub mod logger;
 pub mod metadata;
 pub mod models;
+pub mod ocr;
 pub mod play_monitor;
 pub mod plugins;
 pub mod recommend;
@@ -296,6 +297,17 @@ pub fn run() {
             commands::quick_paste_game_cover,
             commands::get_smart_views,
             commands::save_smart_views,
+            // 便携离线 OCR 悬浮翻译
+            commands::ocr_engine_status,
+            commands::ocr_get_state,
+            commands::ocr_open_overlay,
+            commands::ocr_close_overlay,
+            commands::ocr_start_snip,
+            commands::ocr_cancel_snip,
+            commands::ocr_submit_region,
+            commands::ocr_run_once,
+            commands::ocr_set_watching,
+            commands::ocr_set_config,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

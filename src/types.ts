@@ -1315,3 +1315,42 @@ export interface UnityInstallOptions {
   source_lang?: string | null;
   override_font_zh?: boolean | null;
 }
+
+// ---- 便携离线 OCR 悬浮翻译 ----
+
+export interface OcrRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface OcrEngineStatus {
+  installed: boolean;
+  ocr_dir: string;
+  exe_path: string;
+  available_langs: string[];
+  download_url: string;
+}
+
+export interface OcrStateSnapshot {
+  overlay_open: boolean;
+  source_lang: string;
+  watching: boolean;
+  watch_interval_ms: number;
+  click_through: boolean;
+  last_region: OcrRegion | null;
+  last_source: string;
+  last_translated: string;
+  last_elapsed_ms: number;
+  last_error: string;
+  engine_ready: boolean;
+}
+
+export interface OcrTranslateResult {
+  source_text: string;
+  translated_text: string;
+  elapsed_ms: number;
+  from_cache: boolean;
+  line_count: number;
+}

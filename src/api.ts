@@ -42,6 +42,10 @@ import type {
   MissingGameRow,
   NetworkConfig,
   NewRepository,
+  OcrEngineStatus,
+  OcrRegion,
+  OcrStateSnapshot,
+  OcrTranslateResult,
   PlayProgressStatus,
   PlayStateEvent,
   PluginInfo,
@@ -546,6 +550,30 @@ export const api = {
     invoke<UnityGameProfile>("unity_update_config", { gameId, opts }),
   unityUninstallTranslator: (gameId: number, keepTranslations: boolean) =>
     invoke<UnityGameProfile>("unity_uninstall_translator", { gameId, keepTranslations }),
+
+  // 便携离线 OCR 悬浮翻译
+  ocrEngineStatus: () => invoke<OcrEngineStatus>("ocr_engine_status"),
+  ocrGetState: () => invoke<OcrStateSnapshot>("ocr_get_state"),
+  ocrOpenOverlay: () => invoke<OcrStateSnapshot>("ocr_open_overlay"),
+  ocrCloseOverlay: () => invoke<void>("ocr_close_overlay"),
+  ocrStartSnip: (mode: "once" | "watch") =>
+    invoke<void>("ocr_start_snip", { mode }),
+  ocrCancelSnip: () => invoke<void>("ocr_cancel_snip"),
+  ocrSubmitRegion: (mode: "once" | "watch", region: OcrRegion) =>
+    invoke<OcrTranslateResult>("ocr_submit_region", { mode, region }),
+  ocrRunOnce: () => invoke<OcrTranslateResult>("ocr_run_once"),
+  ocrSetWatching: (watching: boolean) =>
+    invoke<OcrStateSnapshot>("ocr_set_watching", { watching }),
+  ocrSetConfig: (opts: {
+    source_lang?: string;
+    watch_interval_ms?: number;
+    click_through?: boolean;
+  }) =>
+    invoke<OcrStateSnapshot>("ocr_set_config", {
+      sourceLang: opts.source_lang ?? null,
+      watchIntervalMs: opts.watch_interval_ms ?? null,
+      clickThrough: opts.click_through ?? null,
+    }),
 };
 
 export function onScanProgress(cb: (p: ScanProgress) => void): Promise<UnlistenFn> {

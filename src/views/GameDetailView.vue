@@ -1326,6 +1326,15 @@ async function openGameFolder() {
   }
 }
 
+/** 便携离线 OCR 悬浮翻译：详情页顶栏快捷入口 */
+async function openOcrOverlay() {
+  try {
+    await api.ocrOpenOverlay();
+  } catch (e) {
+    emit("toast", `打开屏幕翻译失败：${errorText(e)}`, true);
+  }
+}
+
 /** v0.7.0 v2：从启动方式摘要直达「编辑档案 → 插件配置」页签 */
 function openLaunchConfigTab() {
   editTab.value = "plugins";
@@ -1504,6 +1513,13 @@ onUnmounted(() => {
           @click="openGameFolder"
         >
           📂 打开目录
+        </button>
+        <button
+          class="pill-trans-btn"
+          title="开启离线屏幕 OCR 悬浮翻译（Alt+X 框选 / Alt+Q 锁区追翻）"
+          @click="openOcrOverlay"
+        >
+          🔍 屏幕翻译
         </button>
         <button class="pill-meta-btn" @click="metaDialogOpen = true">⬇ 下载元数据</button>
         <button class="pill-edit-btn" @click="openEditArchive">✎ 编辑档案</button>

@@ -8,6 +8,7 @@ use crate::cheat::CheatBridge;
 use crate::db::Db;
 use crate::metadata::PendingMetaSession;
 use crate::models::ScanProgress;
+use crate::ocr::OcrService;
 use crate::play_monitor::PlayMonitor;
 use crate::scanner::ScanControl;
 use crate::transfer::TransferEngine;
@@ -31,6 +32,8 @@ pub struct AppState {
     pub cheat: Arc<CheatBridge>,
     /// Unity 本地翻译网关（XUnity.AutoTranslator 应答服务）
     pub unity_gateway: Arc<UnityTranslateGateway>,
+    /// 便携离线屏幕 OCR 悬浮翻译服务
+    pub ocr: Arc<OcrService>,
 }
 
 impl AppState {
@@ -48,6 +51,7 @@ impl AppState {
             translation: Arc::new(TranslationRunner::new()),
             cheat: Arc::new(CheatBridge::new()),
             unity_gateway: Arc::new(UnityTranslateGateway::new()),
+            ocr: Arc::new(OcrService::new()),
         }
     }
 }

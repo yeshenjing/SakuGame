@@ -21,6 +21,7 @@ const emit = defineEmits<{
   createCollection: [];
   applySmartView: [view: SmartView];
   deleteSmartView: [id: string];
+  openOcr: [];
 }>();
 
 /** 仓库折叠：前 2 个常显，第 3 个起折叠进「... 展开其余 N 个」 */
@@ -316,6 +317,15 @@ const smartViewList = computed(() => props.smartViews ?? []);
           <path d="M17 8v12m0 0 4-4m-4 4-4-4" />
         </svg>
         <span class="nav-label">搬运</span>
+      </button>
+
+      <button
+        type="button"
+        class="nav-item"
+        title="开启离线屏幕 OCR 悬浮翻译（Alt+X 框选 / Alt+Q 锁区追翻）"
+        @click="emit('openOcr')"
+      >
+        <span class="nav-label">🔍 屏幕翻译</span>
       </button>
 
       <button

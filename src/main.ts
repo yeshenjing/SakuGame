@@ -1,6 +1,8 @@
 import { createApp } from "vue";
 import App from "./App.vue";
 import CheatWindow from "./components/CheatWindow.vue";
+import OcrOverlayWindow from "./components/OcrOverlayWindow.vue";
+import OcrSnipWindow from "./components/OcrSnipWindow.vue";
 import { api } from "./api";
 import "./styles.css";
 
@@ -16,11 +18,21 @@ function formatUnknownError(err: unknown): string {
   }
 }
 
-const isCheatWindow =
-  typeof window !== "undefined" &&
-  new URLSearchParams(window.location.search).get("window") === "cheat";
+const windowParam =
+  typeof window !== "undefined"
+    ? new URLSearchParams(window.location.search).get("window")
+    : null;
 
-const app = createApp(isCheatWindow ? CheatWindow : App);
+const rootComponent =
+  windowParam === "cheat"
+    ? CheatWindow
+    : windowParam === "ocr"
+      ? OcrOverlayWindow
+      : windowParam === "ocr-snip"
+        ? OcrSnipWindow
+        : App;
+
+const app = createApp(rootComponent);
 
 app.config.errorHandler = (err, _instance, info) => {
   api.logFrontendError("ERROR", `vue:${info || "unknown"}`, formatUnknownError(err));

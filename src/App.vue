@@ -221,6 +221,15 @@ function showToast(text: string, error = false) {
   }, 3600);
 }
 
+/** 便携离线 OCR 悬浮翻译：侧栏快捷入口 */
+async function openOcrOverlay() {
+  try {
+    await api.ocrOpenOverlay();
+  } catch (e) {
+    showToast(`打开屏幕翻译失败：${errorText(e)}`, true);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // v0.7.0 v2：Git 版本更新检测（启动静默检查 + 克制提示条）
 // ---------------------------------------------------------------------------
@@ -443,6 +452,7 @@ onUnmounted(() => {
       @create-collection="openCreateCollectionModal"
       @apply-smart-view="onApplySmartView"
       @delete-smart-view="onDeleteSmartView"
+      @open-ocr="openOcrOverlay"
     />
 
     <!-- 自定义无边框标题栏 -->
